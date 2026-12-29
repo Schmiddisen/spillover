@@ -14,6 +14,8 @@ pub struct Settings {
     pub quality: Option<usize>,
     /// Use the processor even if there is a GPU.
     pub cpu: bool,
+    /// Whether networks take turns on the GPU, if not left to the engine.
+    pub turns: Option<bool>,
     /// Where stems go; a folder per song is made inside.
     pub output: PathBuf,
     pub reduce_motion: bool,
@@ -34,7 +36,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         let music = dirs::audio_dir().or_else(dirs::home_dir).unwrap_or_else(std::env::temp_dir);
-        Self { large: false, quality: None, cpu: false, output: music.join("Spillover"), reduce_motion: false, boring: false, speeds: BTreeMap::new(), volume: 0.8, window: [1080.0, 760.0], updates: true, asked: 0, latest: String::new() }
+        Self { large: false, quality: None, cpu: false, turns: None, output: music.join("Spillover"), reduce_motion: false, boring: false, speeds: BTreeMap::new(), volume: 0.8, window: [1080.0, 760.0], updates: true, asked: 0, latest: String::new() }
     }
 }
 
@@ -54,7 +56,12 @@ impl Settings {
 
     /// Where the speed of this kind of work is kept.
     pub fn kind(&self, model: Model, quality: Quality) -> String {
-        format!("{} {} {}", model.title(), quality.name(), if self.cpu { "CPU" } else { "GPU" })
+        let on = match (self.cpu, self.turns) {
+            (true, _) => "CPU",
+            (_, Some(true)) => "GPU in turns",
+            _ => "GPU",
+        };
+        format!("{} {} {on}", model.title(), quality.name())
     }
 
     pub fn device(&self) -> Device {

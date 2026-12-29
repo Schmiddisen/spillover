@@ -22,6 +22,10 @@ fn simd<R>(f: impl FnOnce() -> R) -> R {
         fn avx2<R>(f: impl FnOnce() -> R) -> R {
             f()
         }
+        #[target_feature(enable = "avx")]
+        fn avx<R>(f: impl FnOnce() -> R) -> R {
+            f()
+        }
         #[target_feature(enable = "avx512f,avx512vl,avx512bw,avx512dq,avx2,fma")]
         fn avx512<R>(f: impl FnOnce() -> R) -> R {
             f()
@@ -33,6 +37,10 @@ fn simd<R>(f: impl FnOnce() -> R) -> R {
         if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
             // SAFETY: as above.
             return unsafe { avx2(f) };
+        }
+        if is_x86_feature_detected!("avx") {
+            // SAFETY: as above.
+            return unsafe { avx(f) };
         }
     }
     f()
@@ -79,6 +87,11 @@ fn multiply(m: usize, n: usize, k: usize, out: &mut [f32], out_step: usize, add:
     assert!(m > 0 && n > 0 && k > 0);
     assert!(out.len() >= (m - 1) * out_step + n && a.len() >= (m - 1) * a_step + k);
     assert!(b.len() > (k - 1) * b_steps.0 + (n - 1) * b_steps.1);
+    #[cfg(target_arch = "x86_64")]
+    if crate::avx::wanted() {
+        // SAFETY: AVX is there, and every element lies within the lengths checked above.
+        return unsafe { crate::avx::multiply(m, n, k, out.as_mut_ptr(), out_step, add, a.as_ptr(), a_step, b.as_ptr(), b_steps, scale) };
+    }
     // SAFETY: every element touched lies within the lengths checked above.
     unsafe {
         gemm::gemm(

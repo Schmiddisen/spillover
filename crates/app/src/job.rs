@@ -21,6 +21,7 @@ pub struct Order {
     pub model: Model,
     pub quality: Quality,
     pub device: Device,
+    pub turns: Option<bool>,
     pub output: PathBuf,
 }
 
@@ -88,7 +89,7 @@ impl Worker {
 }
 
 fn run(inbox: &Receiver<Order>, say: &Sender<(usize, Note)>, stop: &Mutex<Arc<AtomicBool>>, wake: &Wake) {
-    let mut loaded: Option<(Model, Device, Splitter)> = None;
+    let mut loaded: Option<Loaded> = None;
     loop {
         let order = match inbox.recv_timeout(IDLE) {
             Ok(o) => o,
@@ -129,20 +130,23 @@ fn at_bank_rate(a: &Audio) -> [Vec<f32>; 2] {
     a.channels.each_ref().map(|c| dsp::resample(c, a.rate, Bank::RATE, dsp::FINE))
 }
 
-fn split(order: &Order, loaded: &mut Option<(Model, Device, Splitter)>, stop: &AtomicBool, tell: &dyn Fn(Note)) -> Result<PathBuf, Error> {
+/// A splitter, and what it was loaded for.
+type Loaded = ((Model, Device, Option<bool>), Splitter);
+
+fn split(order: &Order, loaded: &mut Option<Loaded>, stop: &AtomicBool, tell: &dyn Fn(Note)) -> Result<PathBuf, Error> {
     let stopped = || stop.load(Relaxed);
     let song = decode(&order.song)?;
     if song.is_empty() {
         return Err(Error::Empty);
     }
-    if !loaded.as_ref().is_some_and(|(m, d, _)| (*m, *d) == (order.model, order.device)) {
+    if !loaded.as_ref().is_some_and(|(kind, _)| *kind == (order.model, order.device, order.turns)) {
         tell(Note::Loading);
         // Free the old one first: both may not fit.
         *loaded = None;
-        let options = Options { model: order.model, device: order.device, stems: Stem::ALL.to_vec() };
-        *loaded = Some((order.model, order.device, Splitter::load(&models::folders(), &options)?));
+        let options = Options { model: order.model, device: order.device, stems: Stem::ALL.to_vec(), turns: order.turns };
+        *loaded = Some(((order.model, order.device, order.turns), Splitter::load(&models::folders(), &options)?));
     }
-    let (_, _, splitter) = loaded.as_mut().expect("just loaded");
+    let (_, splitter) = loaded.as_mut().expect("just loaded");
     if stopped() {
         return Err(Error::Stopped);
     }

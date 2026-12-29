@@ -3,6 +3,8 @@
 //! [`Splitter`] loads a released model onto a GPU or the processor and splits
 //! songs into vocals, drums, bass and the rest, exactly as the original does.
 
+#[cfg(target_arch = "x86_64")]
+mod avx;
 pub mod checkpoint;
 mod cpu;
 pub mod decode;

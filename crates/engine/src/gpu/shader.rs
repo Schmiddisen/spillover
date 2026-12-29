@@ -192,7 +192,69 @@ pub fn build(kernel: &str, flags: &[&str], numbers: &[(&str, u32)], able: &Abili
         }
         out.push('\n');
     }
-    out.replace("SOURCE", place)
+    let out = out.replace("SOURCE", place);
+    if able.half { out } else { unpacked(&out) }
+}
+
+/// The same shader for GPUs without 16-bit floats, which are then stored in pairs: every
+/// access to a tensor unpacks or packs them.
+fn unpacked(shader: &str) -> String {
+    let mut out = String::from(
+        "fn fetch(v: vec2<u32>) -> vec4<f32> { return vec4<f32>(unpack2x16float(v.x), unpack2x16float(v.y)); }\n\
+         fn fetch_one(v: u32, i: u32) -> f32 { return unpack2x16float(v)[i % 2u]; }\n\
+         fn keep(v: vec4<f32>) -> vec2<u32> { return vec2<u32>(pack2x16float(v.xy), pack2x16float(v.zw)); }\n",
+    );
+    let (mut fours, mut ones) = (Vec::new(), Vec::new());
+    for line in shader.lines() {
+        let name = |l: &'static str| line.strip_suffix(l).filter(|l| l.trim_start().starts_with("@group")).and_then(|l| l.rsplit(' ').next());
+        if let Some(name) = name(": array<vec4<F>>;") {
+            fours.push(name);
+            out += &line.replace("vec4<F>", "vec2<u32>");
+        } else if let Some(name) = name(": array<F>;") {
+            ones.push(name);
+            out += &line.replace("array<F>", "array<u32>");
+        } else {
+            out += &accesses(line, &fours, &ones);
+        }
+        out.push('\n');
+    }
+    out
+}
+
+fn accesses(code: &str, fours: &[&str], ones: &[&str]) -> String {
+    let part_of_name = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let mut out = String::new();
+    let mut rest = code;
+    while let Some(open) = rest.find('[') {
+        let before = &rest[..open];
+        let start = before.rfind(|c| !part_of_name(c)).map_or(0, |i| i + 1);
+        let name = &before[start..];
+        let known = !before[..start].ends_with('.') && (fours.contains(&name) || ones.contains(&name));
+        if !known {
+            out += &rest[..=open];
+            rest = &rest[open + 1..];
+            continue;
+        }
+        let mut depth = 0;
+        let close = rest[open..].find(|c| {
+            depth += (c == '[') as i32 - (c == ']') as i32;
+            depth == 0
+        });
+        let close = open + close.expect("brackets close on their line");
+        let place = accesses(&rest[open + 1..close], fours, ones);
+        out += &before[..start];
+        rest = &rest[close + 1..];
+        if ones.contains(&name) {
+            out += &format!("fetch_one({name}[({place}) / 2u], {place})");
+        } else if let Some(value) = rest.strip_prefix(" = ") {
+            let end = value.find(';').expect("statements end on their line");
+            out += &format!("{name}[{place}] = keep({})", accesses(&value[..end], fours, ones));
+            rest = &value[end..];
+        } else {
+            out += &format!("fetch({name}[{place}])");
+        }
+    }
+    out + rest
 }
 
 /// A matrix for sums, starting at zero.

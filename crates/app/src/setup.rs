@@ -65,8 +65,8 @@ impl App {
             let rect = Rect::from_min_size(area.min + vec2(i as f32 * (card.x + GAP), 0.0), card);
             let on = self.settings.model() == model;
             let (tag, about) = match model {
-                Model::Small => ("quick", "One network that knows all four stems. Very good already."),
-                Model::Large => ("best", "Three big networks, one per stem, that go over everything repeatedly."),
+                Model::Small => ("recommended", "One network that knows all four stems. The right one for nearly every song."),
+                Model::Large => ("slow", "Three big networks for difficult songs. Not always better."),
             };
             let quality = if on { self.settings.quality() } else { model.default_quality() };
             let r = ui.interact(rect, egui::Id::unique(("model", model.title(), ui.scope_id())), Sense::click());

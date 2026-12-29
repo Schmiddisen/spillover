@@ -19,6 +19,9 @@ Options:
                                         Medium and high are the same for small
   -s, --stems <vocals,drums,bass,other> Stems to write [all]
   -d, --device <auto|gpu|cpu>           What to run on [auto]
+      --memory <auto|full|low>          Graphics memory. low: the networks take turns on
+                                        the GPU, which is slower. The stems are the
+                                        same. auto: low on small graphics cards [auto]
   -o, --output-dir <folder>             A folder per song goes in here [separated]
       --models <folder>                 Look for the weights here first
       --download                        Fetch missing weights from Hugging Face
@@ -34,6 +37,7 @@ struct Wishes {
     quality: Option<Quality>,
     stems: Vec<Stem>,
     device: Device,
+    turns: Option<bool>,
     output: PathBuf,
     models: Option<PathBuf>,
     download: bool,
@@ -46,6 +50,7 @@ fn parse(args: impl Iterator<Item = std::ffi::OsString>) -> Result<Wishes, Strin
         quality: None,
         stems: Vec::new(),
         device: Device::Auto,
+        turns: None,
         output: "separated".into(),
         models: None,
         download: false,
@@ -82,6 +87,14 @@ fn parse(args: impl Iterator<Item = std::ffi::OsString>) -> Result<Wishes, Strin
                     "gpu" => Device::Gpu,
                     "cpu" => Device::Cpu,
                     other => return Err(format!("There is no device called {other}")),
+                }
+            }
+            "--memory" => {
+                w.turns = match word(value()?).as_str() {
+                    "auto" => None,
+                    "full" => Some(false),
+                    "low" => Some(true),
+                    other => return Err(format!("--memory cannot be {other}")),
                 }
             }
             "-s" | "--stems" => {
@@ -149,7 +162,7 @@ fn run(w: &Wishes) -> Result<bool, String> {
         }
         fetch(w.model)?;
     }
-    let options = Options { model: w.model, device: w.device, stems: w.stems.clone() };
+    let options = Options { model: w.model, device: w.device, stems: w.stems.clone(), turns: w.turns };
     let mut splitter = Splitter::load(&folders, &options).map_err(|e| e.to_string())?;
     eprintln!("{} on {}", w.model.name(), splitter.device);
     if let Some(e) = &splitter.trouble {
@@ -231,7 +244,8 @@ mod tests {
 
     #[test]
     fn options_are_understood() {
-        let w = words("-m v1-Large --stems drums,vocals,drums -q high a.wav -- -b.wav").unwrap();
+        let w = words("-m v1-Large --stems drums,vocals,drums -q high --memory low a.wav -- -b.wav").unwrap();
+        assert_eq!(w.turns, Some(true));
         assert_eq!((w.model, w.quality), (Model::Large, Some(Quality::High)));
         assert_eq!(w.stems, [Stem::Drums, Stem::Vocals]);
         assert_eq!(w.songs, [PathBuf::from("a.wav"), "-b.wav".into()]);

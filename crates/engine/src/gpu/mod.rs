@@ -25,6 +25,8 @@ use crate::net::{Activation, Adapter, Axis, Backend, Block, Conv, Downsample, Gr
 pub use shader::Abilities;
 use shader::{Look, Product};
 
+/// Bytes of a stored number. GPUs that cannot calculate with 16 bits unpack them.
+const NUMBER: u64 = 2;
 /// Room after every tensor, since blocks of a product may reach past its last row.
 const SLACK: u64 = 16 * 8192 * 4;
 /// Largest tensor made between two layers of a feed-forward network.
@@ -33,17 +35,19 @@ const SLICE: u64 = 192 << 20;
 /// Windows resets a GPU that is busy for two.
 const TURN: f64 = 0.1;
 
-type Shelf = Rc<RefCell<HashMap<u64, Vec<wgpu::Buffer>>>>;
+type Shelf = Rc<RefCell<Vec<wgpu::Buffer>>>;
 
 /// Memory for activations. It goes back on the shelf when dropped.
 pub struct Tensor {
+    /// May be larger than was asked for.
     buffer: wgpu::Buffer,
+    count: usize,
     shelf: Shelf,
 }
 
 impl Drop for Tensor {
     fn drop(&mut self) {
-        self.shelf.borrow_mut().entry(self.buffer.size()).or_default().push(self.buffer.clone());
+        self.shelf.borrow_mut().push(self.buffer.clone());
     }
 }
 
@@ -55,12 +59,18 @@ pub struct Gpu {
     shelf: Shelf,
     commands: RefCell<Option<wgpu::CommandEncoder>>,
     waiting: Cell<u32>,
+    /// Bytes of weights on their way to the GPU.
+    travelling: Cell<usize>,
     /// Kernels run since this was opened, if its driver minds. See [`Backend::worked`].
     runs: Option<Cell<u32>>,
     /// Multiplications recorded since the last submission, and how many fit into a [`TURN`].
     work: Cell<f64>,
     turn: Cell<f64>,
+    /// What fits while the GPU is cool, which is the most there ever is.
+    cool: Cell<f64>,
     lost: Arc<std::sync::Mutex<Option<String>>>,
+    /// Bytes of its own memory, if it has some and says how much.
+    pub memory: Option<u64>,
     /// Time per kernel, when asked for with SPILLOVER_PROFILE.
     profile: Option<RefCell<HashMap<String, (u32, Duration)>>>,
 }
@@ -93,7 +103,7 @@ impl Gpu {
                 };
                 (kind, a.features().contains(wgpu::Features::SHADER_F16), a.get_info().backend == wgpu::Backend::Vulkan)
             })
-            .ok_or_else(|| Error::Gpu("none was found".into()))?;
+            .ok_or_else(|| Error::Gpu(if cfg!(target_os = "linux") { "no Vulkan driver for one was found" } else { "none was found" }.into()))?;
         let info = adapter.get_info();
         let able = Abilities::of(&adapter);
         let mut features = wgpu::Features::IMMEDIATES;
@@ -132,10 +142,13 @@ impl Gpu {
             shelf: Default::default(),
             commands: Default::default(),
             waiting: Cell::new(0),
+            travelling: Cell::new(0),
             runs: watched.then(Cell::default),
             work: Cell::new(0.0),
             turn: Cell::new(f64::MAX),
+            cool: Cell::new(f64::MAX),
             lost,
+            memory: memory(&adapter),
             profile: std::env::var_os("SPILLOVER_PROFILE").map(|_| Default::default()),
         };
         gpu.prove()?;
@@ -143,6 +156,7 @@ impl Gpu {
         // Few enough multiplications for the slowest.
         let speed = gpu.speed(0.004);
         gpu.turn.set(speed * TURN);
+        gpu.cool.set(speed * TURN);
         Ok((gpu, info.name))
     }
 
@@ -317,14 +331,14 @@ impl Gpu {
         self.work.set(self.work.get() + work);
     }
 
-    fn number(&self) -> u64 {
-        if self.able.half { 2 } else { 4 }
-    }
-
-    /// Room for `count` numbers.
+    /// Room for `count` numbers: the smallest buffer on the shelf that is large enough.
     fn tensor(&self, count: usize) -> Tensor {
-        let size = (count as u64 * self.number() + SLACK).next_multiple_of(1 << 16);
-        let found = self.shelf.borrow_mut().get_mut(&size).and_then(Vec::pop);
+        let size = (count as u64 * NUMBER + SLACK).next_multiple_of(1 << 16);
+        let found = {
+            let mut shelf = self.shelf.borrow_mut();
+            let best = shelf.iter().enumerate().filter(|(_, b)| b.size() >= size).min_by_key(|(_, b)| b.size()).map(|(i, _)| i);
+            best.map(|i| shelf.swap_remove(i))
+        };
         let buffer = found.unwrap_or_else(|| {
             self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: None,
@@ -333,22 +347,15 @@ impl Gpu {
                 mapped_at_creation: false,
             })
         });
-        Tensor { buffer, shelf: self.shelf.clone() }
+        Tensor { buffer, count, shelf: self.shelf.clone() }
     }
 
     /// `values` as the GPU stores them.
     fn fill(&self, values: &[f32], to: &mut [u8]) {
         const PART: usize = 1 << 16;
-        let size = self.number() as usize;
-        to.par_chunks_mut(PART * size).zip(values.par_chunks(PART)).for_each(|(to, from)| {
-            if size == 2 {
-                match bytemuck::try_cast_slice_mut::<u8, f16>(&mut to[..from.len() * 2]) {
-                    Ok(to) => to.convert_from_f32_slice(from),
-                    Err(_) => to.as_chunks_mut::<2>().0.iter_mut().zip(from).for_each(|(t, f)| t.copy_from_slice(&f16::from_f32(*f).to_le_bytes())),
-                }
-            } else {
-                to[..from.len() * 4].copy_from_slice(bytemuck::cast_slice(from));
-            }
+        to.par_chunks_mut(PART * 2).zip(values.par_chunks(PART)).for_each(|(to, from)| match bytemuck::try_cast_slice_mut::<u8, f16>(&mut to[..from.len() * 2]) {
+            Ok(to) => to.convert_from_f32_slice(from),
+            Err(_) => to.as_chunks_mut::<2>().0.iter_mut().zip(from).for_each(|(t, f)| t.copy_from_slice(&f16::from_f32(*f).to_le_bytes())),
         });
     }
 
@@ -356,7 +363,7 @@ impl Gpu {
         let t = self.tensor(values.len());
         // Work that still uses this memory was recorded earlier and must run first.
         self.submit();
-        let size = values.len() as u64 * self.number();
+        let size = values.len() as u64 * NUMBER;
         if let Some(mut view) = std::num::NonZeroU64::new(size.next_multiple_of(4)).and_then(|n| self.queue.write_buffer_with(&t.buffer, 0, n)) {
             let mut bytes = vec![0u8; view.len()];
             self.fill(values, &mut bytes);
@@ -427,9 +434,14 @@ impl Gpu {
         }
     }
 
+    /// Waits until everything sent off is done.
+    fn wait(&self) {
+        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+    }
+
     fn finish(&self) {
         self.submit();
-        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+        self.wait();
     }
 
     /// A kernel that gives each of `count` items one invocation.
@@ -516,7 +528,7 @@ impl Gpu {
     #[allow(clippy::too_many_arguments)]
     fn feed(&self, norm: &Norm<wgpu::Buffer>, up: &Linear<wgpu::Buffer>, kind: Activation, down: &Linear<wgpu::Buffer>, x: &Tensor, rows: usize) {
         let dim = norm.dim;
-        let most = (SLICE / (up.n_out as u64 * self.number())) as usize / 32 * 32;
+        let most = (SLICE / (up.n_out as u64 * NUMBER)) as usize / 32 * 32;
         for first in (0..rows).step_by(most) {
             let rows = most.min(rows - first);
             let a = self.tensor(rows * dim);
@@ -586,6 +598,27 @@ impl Gpu {
     }
 }
 
+/// Bytes of memory on a graphics card. SPILLOVER_MEMORY, in GB, pretends that it has less.
+fn memory(adapter: &wgpu::Adapter) -> Option<u64> {
+    if let Some(wish) = std::env::var("SPILLOVER_MEMORY").ok().and_then(|v| v.parse::<f64>().ok()) {
+        return Some((wish * 1e9) as u64);
+    }
+    if adapter.get_info().device_type != wgpu::DeviceType::DiscreteGpu {
+        return None;
+    }
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    {
+        // SAFETY: the adapter is only asked, and nothing of it is kept.
+        let adapter = unsafe { adapter.as_hal::<wgpu::hal::api::Vulkan>() }?;
+        // SAFETY: as above.
+        let all = unsafe { adapter.shared_instance().raw_instance().get_physical_device_memory_properties(adapter.raw_physical_device()) };
+        // Heaps on the card have the lowest flag. Some cards show a small part of it as another heap.
+        all.memory_heaps[..all.memory_heap_count as usize].iter().filter(|h| h.flags.as_raw() & 1 != 0).map(|h| h.size).max()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    None
+}
+
 /// Places are given as [first, step per batch, step per head, step per row].
 #[derive(Clone, Copy)]
 struct Attention {
@@ -611,6 +644,21 @@ impl Backend for Gpu {
         self.lost.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
+    fn retune(&self) {
+        self.finish();
+        let fits = self.speed(0.004) * TURN;
+        let cool = self.cool.get();
+        // Left alone if it is about as fast, as sizes also decide how sums are rounded.
+        self.turn.set(if fits > cool / 1.5 { cool } else { fits.max(cool / 32.0) });
+    }
+
+    fn clear(&self) {
+        self.finish();
+        self.shelf.borrow_mut().clear();
+        // Only now nothing uses the buffers any more.
+        self.wait();
+    }
+
     fn worked(&self) -> u32 {
         self.runs.as_ref().map_or(0, Cell::get)
     }
@@ -626,8 +674,16 @@ impl Backend for Gpu {
     }
 
     fn weights(&self, values: Floats) -> wgpu::Buffer {
-        let mut bytes = vec![0u8; (values.len() * self.number() as usize).next_multiple_of(16)];
+        let mut bytes = vec![0u8; (values.len() * NUMBER as usize).next_multiple_of(16)];
         self.fill(&values, &mut bytes);
+        // They travel through other buffers, which take up memory until they have arrived.
+        self.travelling.set(self.travelling.get() + bytes.len());
+        if self.travelling.get() > 128 << 20 {
+            self.submit();
+            self.queue.submit([]);
+            self.wait();
+            self.travelling.set(bytes.len());
+        }
         self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: &bytes, usage: wgpu::BufferUsages::STORAGE })
     }
 
@@ -641,8 +697,7 @@ impl Backend for Gpu {
     }
 
     fn norm(&self, x: &mut Tensor, norm: &Norm<wgpu::Buffer>) {
-        let rows = (x.buffer.size() - SLACK) / self.number() / norm.dim as u64;
-        self.normal(norm, None, x, rows as usize);
+        self.normal(norm, None, x, x.count / norm.dim);
     }
 
     fn block(&self, x: &mut Tensor, grid: Grid, axis: Axis, b: &Block<wgpu::Buffer>, rotary: &Rotary<wgpu::Buffer>) {
@@ -766,7 +821,7 @@ impl Backend for Gpu {
         let out = Grid { frames: grid.frames, bands: a.queries };
         let y = self.tensor(out.rows() * dim);
         // Some frames at a time, as keys and values are large.
-        let most = ((SLICE / (stride as u64 * 2 * width as u64 * self.number())) as usize / 2 * 2).max(2);
+        let most = ((SLICE / (stride as u64 * 2 * width as u64 * NUMBER)) as usize / 2 * 2).max(2);
         for first in (0..grid.frames).step_by(most) {
             let frames = most.min(grid.frames - first);
             let rows = frames * stride;
@@ -808,7 +863,7 @@ impl Backend for Gpu {
     }
 
     fn read(&self, x: &Tensor, len: usize) -> Vec<f32> {
-        let size = (len as u64 * self.number()).next_multiple_of(4);
+        let size = (len as u64 * NUMBER).next_multiple_of(4);
         let copy = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
             size,
@@ -824,7 +879,7 @@ impl Backend for Gpu {
         copy.map_async(wgpu::MapMode::Read, .., move |r| {
             let _ = done.send(r.is_ok());
         });
-        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+        self.wait();
         let mut out = vec![0f32; len];
         if wait.recv() != Ok(true) {
             self.lost.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert("it stopped answering".into());
@@ -834,17 +889,13 @@ impl Backend for Gpu {
             Ok(view) => view,
             Err(_) => return out,
         };
-        if self.able.half {
-            let halves: &[f16] = bytemuck::cast_slice(&view);
-            out.par_chunks_mut(1 << 16).zip(halves.par_chunks(1 << 16)).for_each(|(o, h)| h[..o.len()].convert_to_f32_slice(o));
-        } else {
-            out.copy_from_slice(&bytemuck::cast_slice(&view)[..len]);
-        }
+        let halves: &[f16] = bytemuck::cast_slice(&view);
+        out.par_chunks_mut(1 << 16).zip(halves.par_chunks(1 << 16)).for_each(|(o, h)| h[..o.len()].convert_to_f32_slice(o));
         out
     }
 
     fn add_everywhere(&self, x: &mut Tensor, row: &wgpu::Buffer, dim: usize) {
-        let count = ((x.buffer.size() - SLACK) / self.number()) as usize / 4;
+        let count = x.count / 4;
         self.each("spread", &[], &[(0, &x.buffer), (1, row)], &[u32::MAX, 1, dim as u32, 0], count);
     }
 

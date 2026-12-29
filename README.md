@@ -19,16 +19,24 @@ Drop a song and get four WAV files to drag into your DAW. Everything runs on you
 | | Small | Large |
 |---|---|---|
 | One-time download | 1.8 GB | 4.1 GB |
-| GPU memory | 4.3 GB | 6.7 GB |
+| GPU memory, typical | 2.3 GB | 4.4 GB |
+| GPU memory, minimum (slower) | 1.4 GB | 2.6 GB |
 | 3 minute song, RTX 3090 | 15 s | 2½ min (medium), 7 min (high), 14 min (highest) |
+| The same on an RX 9070 XT | 20 s | 15 min (highest) |
+| The same on an RTX 5070 | 25 s | 4 min (medium) |
+| The same on an M4 MacBook Air | 2½ min | 38 min (medium) |
+| The same on a GTX 970 | 4½ min | not tested |
 | The same on an M1 Mac | about 7 min | not tested |
 | The same on a Ryzen 7 5700X3D | 9 min | hours |
+| The same on a Core i7-3770 | 2½ hours | ∞ |
+
+Small is the right one for nearly every song. Large is for difficult ones, and not always better.
 
 Times are estimates.
 
 ## GPUs
 
-Any with Vulkan, Metal or Direct3D 12 and enough memory should work. **Only an RTX 3090 and an M1 have been tested.** [Reports](https://github.com/iGerman00/spillover/issues) about others are welcome. GPUs without 16-bit floats need more memory, 7.6 GB for Small. If the GPU fails, Spillover goes on with the processor.
+Any with Vulkan, Metal or Direct3D 12 and enough memory should work. I have tested an RTX 3090 and an M1, and people report that an RTX 5070, a GTX 970, an RX 9070 XT and Windows work. **Intel GPUs are untested.** [Reports](https://github.com/iGerman00/spillover/issues) are welcome. With less than the typical memory, the networks take turns on the GPU. The stems are the same. If the GPU fails, Spillover goes on with the processor.
 
 With several GPUs it takes the dedicated one. To choose another, set `SPILLOVER_GPU` to part of its name.
 

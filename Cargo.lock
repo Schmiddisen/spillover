@@ -4039,7 +4039,7 @@ dependencies = [
 
 [[package]]
 name = "spillover"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "cpal",
  "dirs",
@@ -4064,7 +4064,7 @@ dependencies = [
 
 [[package]]
 name = "spillover-cli"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "spillover-engine",
  "spillover-models",
@@ -4072,7 +4072,7 @@ dependencies = [
 
 [[package]]
 name = "spillover-engine"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "bytemuck",
  "gemm",
@@ -4088,7 +4088,7 @@ dependencies = [
 
 [[package]]
 name = "spillover-models"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "dirs",
  "ring",

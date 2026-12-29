@@ -177,6 +177,11 @@ pub trait Backend {
     fn trouble(&self) -> Option<String> {
         None
     }
+    /// Fits the size of the work handed over at once to how fast the device is now. Heat can
+    /// make it several times slower than it was at the start.
+    fn retune(&self) {}
+    /// Gives back memory that is only kept to be used again.
+    fn clear(&self) {}
     /// Kernels run so far on a device that should be replaced after too many of them.
     fn worked(&self) -> u32 {
         0

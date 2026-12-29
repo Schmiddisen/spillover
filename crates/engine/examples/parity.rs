@@ -43,8 +43,7 @@ fn main() {
         &Options {
             model,
             device,
-            stems,
-        },
+            stems, turns: None },
     )
     .expect("the model loads");
     println!(

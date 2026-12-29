@@ -20,6 +20,16 @@ pub fn folders() -> Vec<PathBuf> {
     std::iter::once(own_folder()).chain(torch.map(|t| t.join("hub").join("checkpoints"))).collect()
 }
 
+/// The folder with the networks, for people, and the bytes they take up there.
+pub fn kept() -> (PathBuf, u64) {
+    let size = |folder: &Path| -> u64 {
+        let files = Model::ALL.into_iter().flat_map(Model::weights).flat_map(|w| [folder.join(w.file), part(folder, w)]);
+        files.filter_map(|f| Some(f.metadata().ok()?.len())).sum()
+    };
+    let all = folders().into_iter().map(|f| (size(&f), f)).find(|(bytes, _)| *bytes > 0);
+    all.map_or_else(|| (own_folder(), 0), |(bytes, folder)| (folder, bytes))
+}
+
 pub fn missing(model: Model) -> Vec<Weights> {
     let folders = folders();
     model.weights().filter(|w| locate(&folders, *w).is_none()).collect()

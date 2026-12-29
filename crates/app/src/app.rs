@@ -158,6 +158,10 @@ pub struct App {
     /// Weights the chosen model still lacks, and those each one does.
     pub missing: Vec<Weights>,
     pub lacks: [Vec<Weights>; 2],
+    /// Where they are, and how many bytes they take up.
+    kept: (PathBuf, u64),
+    /// Whether the window had the focus. Networks may be deleted while it does not.
+    focused: bool,
     /// With when it began, and how much was there already.
     pub download: Option<(Download, Instant, u64)>,
     /// How fast this computer is, on which device.
@@ -198,6 +202,8 @@ impl App {
             player: Player::new(settings.volume),
             missing: Vec::new(),
             lacks: Default::default(),
+            kept: Default::default(),
+            focused: false,
             saved: settings.clone(),
             settings,
             last_save: Instant::now(),
@@ -277,6 +283,7 @@ impl App {
     pub fn look_for_models(&mut self) {
         self.lacks = Model::ALL.map(models::missing);
         self.missing = models::missing(self.settings.model());
+        self.kept = models::kept();
     }
 
     fn say(&mut self, text: impl Into<String>) {
@@ -451,7 +458,7 @@ impl App {
         song.state = State::Working;
         song.made = Some((model, quality));
         let id = song.id;
-        self.worker.split(Order { id, song: song.path.clone(), model, quality, device: self.settings.device(), output: self.settings.output.clone() });
+        self.worker.split(Order { id, song: song.path.clone(), model, quality, device: self.settings.device(), turns: self.settings.turns, output: self.settings.output.clone() });
         self.run = Some(Run {
             id,
             loading: false,
@@ -760,14 +767,28 @@ impl App {
             ui.set_width(WIDTH);
             ui.label(egui::RichText::new("Stems go to").font(legend(12.5)).color(QUIET));
             ui.horizontal(|ui| {
-                let place = tilde(&self.settings.output);
-                ui.add_sized(vec2(WIDTH - 88.0, 28.0), egui::Label::new(place).truncate().halign(egui::Align::LEFT)).on_hover_text(self.settings.output.display().to_string());
+                path(ui, WIDTH - 88.0, &self.settings.output);
                 if lamp_button(ui, &mut self.motion, vec2(80.0, 28.0), "Change", false, LAMP).clicked() {
                     self.ask(ui.ctx(), || rfd::FileDialog::new().set_title("Where should stems go?").pick_folder().map_or(Choice::Nothing, Choice::Output));
                 }
             });
+            let (folder, bytes) = &self.kept;
+            let title = if *bytes > 0 { format!("Networks take up {} in", crate::setup::gigabytes(*bytes)) } else { "Networks go to".into() };
+            ui.label(egui::RichText::new(title).font(legend(12.5)).color(QUIET));
+            ui.horizontal(|ui| {
+                path(ui, WIDTH - 88.0, folder);
+                if lamp_button(ui, &mut self.motion, vec2(80.0, 28.0), "Open", false, LAMP).tip("Delete the ones you do not need. They can be downloaded again.").clicked() {
+                    let folder = folder.clone();
+                    // In a thread, as some desktops take their time to answer.
+                    std::thread::spawn(move || {
+                        let _ = std::fs::create_dir_all(&folder);
+                        opener::open(folder)
+                    });
+                }
+            });
             ui.add_space(4.0);
             switch(ui, &mut self.motion, WIDTH, &mut self.settings.cpu, "Leave the GPU alone").tip("Splits on the processor instead, which takes much longer.");
+            ui.add_enabled_ui(!self.settings.cpu, |ui| self.memory(ui, WIDTH));
             if switch(ui, &mut self.motion, WIDTH, &mut self.settings.reduce_motion, "Reduce motion").changed() {
                 self.motion.reduced = self.settings.reduce_motion;
             }
@@ -786,6 +807,30 @@ impl App {
             }
         });
         self.genie.pop(&mut self.motion, r, shown);
+    }
+
+    /// Whether the networks take turns on the GPU.
+    fn memory(&mut self, ui: &mut Ui, width: f32) {
+        ui.label(egui::RichText::new("Graphics memory").font(legend(12.5)).color(QUIET));
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            for (name, turns) in [("Automatic", None), ("Load all", Some(false)), ("Take turns", Some(true))] {
+                if lamp_button(ui, &mut self.motion, vec2((width - 12.0) / 3.0, 28.0), name, self.settings.turns == turns, LAMP).clicked() {
+                    self.settings.turns = turns;
+                }
+            }
+        });
+        let model = self.settings.model();
+        let needs = |turns| format!("{} needs about {}.", model.title(), crate::setup::gigabytes(model.uses(turns)));
+        let help = match self.settings.turns {
+            None => "Loads all networks, or lets them take turns if memory is short. The stems are the same.".into(),
+            Some(false) => format!("Every network stays on the GPU, which is fastest. {}", needs(false)),
+            Some(true) => format!("Networks take turns on the GPU, which is slower. The stems are the same. {}", needs(true)),
+        };
+        // Always two lines, so that nothing jumps.
+        let (rect, _) = ui.allocate_exact_size(vec2(width, 34.0), Sense::hover());
+        ui.painter().galley(rect.min, ui.painter().layout(help, body(12.5), QUIET, width), QUIET);
+        ui.add_space(4.0);
     }
 
     /// This version, and the way to a newer one.
@@ -1073,7 +1118,7 @@ impl App {
         let pointer = r.hover_pos().map(|p| (p - glass.min, ui.input(|i| i.pointer.delta())));
         let stir = Stir { amounts: self.mixture(), levels: self.levels, moved, pointer };
         if self.tank.flow(dt, glass.size(), &stir, self.motion.reduced) {
-            ui.ctx().request_repaint();
+            self.redraw(ui.ctx());
         }
         if flat() {
             return;
@@ -1216,12 +1261,23 @@ impl App {
         self.playhead += if off.abs() > 0.2 * rate || !self.player.playing() { off } else { off * (dt as f64 * 4.0).min(1.0) };
     }
 
+    /// Asks for the next frame of something that moves.
+    fn redraw(&self, ctx: &egui::Context) {
+        // macOS ends the whole app if drawing fails, which happened on a hot MacBook. So draw
+        // half as often there while the GPU has work.
+        if cfg!(target_os = "macos") && self.run.is_some() && !self.settings.cpu {
+            ctx.request_repaint_after(Duration::from_millis(30));
+        } else {
+            ctx.request_repaint();
+        }
+    }
+
     fn keep_moving(&mut self, ctx: &egui::Context, lens: bool) {
         let growing = self.shown().is_some_and(|s| !s.growing.is_empty());
         let blinking = self.run.is_some() && !self.motion.reduced;
         if self.player.playing() {
             self.silent_since = None;
-            ctx.request_repaint();
+            self.redraw(ctx);
         } else if self.shown().is_some_and(|s| s.bank.is_some()) {
             let since = *self.silent_since.get_or_insert_with(Instant::now);
             if since.elapsed() > Duration::from_millis(400) {
@@ -1231,7 +1287,7 @@ impl App {
             }
         }
         if lens || growing || !self.spills.is_empty() || self.motion.moving() {
-            ctx.request_repaint();
+            self.redraw(ctx);
         } else if blinking {
             ctx.request_repaint_after(Duration::from_millis(50));
         } else if self.run.is_some() || self.message.is_some() {
@@ -1287,6 +1343,15 @@ fn tape(p: &egui::Painter, surface: &Surface, rect: Rect, lit: f32, hover: bool)
     surface.grain(p, rect.shrink2(vec2(3.0, 0.0)), 0.5);
 }
 
+/// A folder in a row of the settings, all of it when pointed at.
+fn path(ui: &mut Ui, width: f32, folder: &Path) {
+    let row = egui::Layout::left_to_right(egui::Align::Center);
+    ui.allocate_ui_with_layout(vec2(width, 28.0), row, |ui| {
+        ui.set_min_size(vec2(width, 28.0));
+        ui.add(egui::Label::new(tilde(folder)).truncate()).on_hover_text(folder.display().to_string());
+    });
+}
+
 fn tilde(path: &Path) -> String {
     match dirs::home_dir().and_then(|h| path.strip_prefix(h).ok().map(Path::to_path_buf)) {
         Some(rest) if !cfg!(windows) => format!("~/{}", rest.display()),
@@ -1313,6 +1378,11 @@ impl eframe::App for App {
         self.keys(ctx);
         self.spell(ctx);
         self.look_for_updates(ctx);
+        let focused = ctx.input(|i| i.focused);
+        if focused && !self.focused {
+            self.look_for_models();
+        }
+        self.focused = focused;
         self.follow(dt);
         let lens = self.lens.step(dt, self.motion.reduced);
 

@@ -12,7 +12,7 @@ use crate::cpu::Cpu;
 use crate::decode::Audio;
 use crate::dsp::{self, C32};
 use crate::gpu::Gpu;
-use crate::model::{BINS, CHUNK, HOP, Model, PATCH, PATCHES, Quality, RATE, Stem, WINDOW, Weights};
+use crate::model::{BINS, CHUNK, EncoderShape, HOP, Model, PATCH, PATCHES, Quality, RATE, Stem, WINDOW, Weights};
 use crate::net::{Backend, Encoder, Peek, Rotary, Separator, pad};
 use crate::Error;
 
@@ -30,6 +30,10 @@ pub struct Options {
     pub device: Device,
     /// Stems to separate. The large model skips the networks it does not need.
     pub stems: Vec<Stem>,
+    /// Whether the networks take turns on the GPU, which needs less memory and more time, and
+    /// gives the same stems. If not said, they do on small graphics cards. They always do once
+    /// memory ran out.
+    pub turns: Option<bool>,
 }
 
 /// Separated stems, at the rate and length of the song.
@@ -70,6 +74,8 @@ pub struct Splitter {
     engine: Option<Box<dyn Engine + Send>>,
     folders: Vec<PathBuf>,
     options: Options,
+    /// Whether the GPU ran out of memory with everything on it.
+    tight: bool,
     pub model: Model,
     /// What it runs on, for people.
     pub device: String,
@@ -109,15 +115,22 @@ fn find(folders: &[PathBuf], weights: Weights) -> Result<PathBuf, Error> {
 impl Splitter {
     /// Loads the weights, whose files may lie in any of `folders`.
     pub fn load(folders: &[PathBuf], options: &Options) -> Result<Self, Error> {
-        let (engine, device, trouble) = Self::engine(folders, options)?;
+        let mut tight = options.turns == Some(true);
+        let (engine, device, trouble) = Self::engine(folders, options, &mut tight)?;
         let stems = if options.stems.is_empty() { Stem::ALL.to_vec() } else { options.stems.clone() };
-        Ok(Self { engine: Some(engine), folders: folders.to_vec(), options: options.clone(), model: options.model, device, trouble, stems })
+        Ok(Self { engine: Some(engine), folders: folders.to_vec(), options: options.clone(), tight, model: options.model, device, trouble, stems })
     }
 
-    fn engine(folders: &[PathBuf], options: &Options) -> Result<Loaded, Error> {
+    fn engine(folders: &[PathBuf], options: &Options, tight: &mut bool) -> Result<Loaded, Error> {
         match options.device {
             Device::Cpu => Ok((Self::on_cpu(folders, options)?, cpu_name(), None)),
-            _ => match Self::on_gpu(folders, options) {
+            _ => match Self::on_gpu(folders, options, *tight).or_else(|e| {
+                if *tight || !short_of_memory(&e.to_string()) {
+                    return Err(e);
+                }
+                *tight = true;
+                Self::on_gpu(folders, options, true)
+            }) {
                 Err(Error::Gpu(e)) if options.device == Device::Auto => Ok((Self::on_cpu(folders, options)?, cpu_name(), Some(e))),
                 other => other.map(|(engine, name)| (engine, name, None)),
             },
@@ -133,7 +146,7 @@ impl Splitter {
         let engine = match self.engine.take() {
             Some(e) => e,
             None => {
-                let (engine, device, trouble) = Self::engine(&self.folders, &self.options)?;
+                let (engine, device, trouble) = Self::engine(&self.folders, &self.options, &mut self.tight)?;
                 self.device = device;
                 // Kept if it is why the processor was chosen earlier.
                 self.trouble = trouble.or(self.trouble.take());
@@ -144,12 +157,13 @@ impl Splitter {
     }
 
     fn on_cpu(folders: &[PathBuf], options: &Options) -> Result<Box<dyn Engine + Send>, Error> {
-        Ok(Box::new(Nets::load(Cpu, folders, options)?))
+        Ok(Box::new(Nets::load(Cpu, folders, options, false)?))
     }
 
-    fn on_gpu(folders: &[PathBuf], options: &Options) -> Result<(Box<dyn Engine + Send>, String), Error> {
+    fn on_gpu(folders: &[PathBuf], options: &Options, tight: bool) -> Result<(Box<dyn Engine + Send>, String), Error> {
         let (gpu, name) = Gpu::open()?;
-        let nets = Nets::load(gpu, folders, options)?;
+        let tight = tight || options.turns.is_none() && gpu.memory.is_some_and(|m| m < options.model.memory());
+        let nets = Nets::load(gpu, folders, options, tight)?;
         match nets.on.trouble() {
             Some(e) => Err(Error::Gpu(e)),
             None => Ok((Box::new(nets), name)),
@@ -207,6 +221,10 @@ impl Splitter {
                 took = engine.worked().saturating_sub(before);
                 let Some(e) = trouble else { break estimates.ok_or(Error::Stopped)? };
                 self.engine = None;
+                if !self.tight && short_of_memory(&e) {
+                    self.tight = true;
+                    continue;
+                }
                 self.trouble = Some(e.clone());
                 troubles += 1;
                 // GPUs get lost when the computer sleeps, and share their memory with games.
@@ -272,6 +290,10 @@ impl Splitter {
     }
 }
 
+fn short_of_memory(trouble: &str) -> bool {
+    trouble.to_lowercase().contains("memory")
+}
+
 /// What `stems` leave of a song.
 fn remainder(mut song: [Vec<f32>; 2], stems: &Stems) -> [Vec<f32>; 2] {
     for (_, stem) in stems {
@@ -301,7 +323,10 @@ fn fade(len: usize, first: bool, last: bool) -> Vec<f32> {
 /// The networks of a model on some backend.
 struct Nets<B: Backend> {
     on: B,
-    encoder: Encoder<B::W>,
+    /// Where memory is tight, it is only there while it listens.
+    encoder: Option<Encoder<B::W>>,
+    encoder_file: Option<Checkpoint>,
+    encoder_shape: EncoderShape,
     separators: Vec<(&'static [Stem], Separator<B::W>)>,
     time_rotary: Rotary<B::W>,
     /// By number of steps: the last chunk of a song may be shorter.
@@ -309,9 +334,16 @@ struct Nets<B: Backend> {
 }
 
 impl<B: Backend> Nets<B> {
-    fn load(on: B, folders: &[PathBuf], options: &Options) -> Result<Self, Error> {
-        let (shape, file) = options.model.encoder();
-        let encoder = Encoder::load(&Checkpoint::open(&find(folders, file)?)?, shape, &on)?;
+    fn load(on: B, folders: &[PathBuf], options: &Options, tight: bool) -> Result<Self, Error> {
+        let (encoder_shape, file) = options.model.encoder();
+        let file = Checkpoint::open(&find(folders, file)?)?;
+        // Loaded either way, which shows that the file is right and that there is room.
+        let mut encoder = Some(Encoder::load(&file, encoder_shape, &on)?);
+        if tight {
+            encoder = None;
+            on.clear();
+        }
+        let encoder_file = tight.then_some(file);
         let (shape, files) = options.model.separators();
         let all = options.stems.is_empty() || (options.model == Model::Large && options.stems.contains(&Stem::Other));
         let separators = files
@@ -320,7 +352,7 @@ impl<B: Backend> Nets<B> {
             .map(|(stems, file)| Ok((*stems, Separator::load(&Checkpoint::open(&find(folders, *file)?)?, shape, &on)?)))
             .collect::<Result<Vec<_>, Error>>()?;
         let time_rotary = separators[0].1.time_rotary(&on, dsp::frames(CHUNK));
-        Ok(Self { on, encoder, separators, time_rotary, encoder_rotary: HashMap::new() })
+        Ok(Self { on, encoder, encoder_file, encoder_shape, separators, time_rotary, encoder_rotary: HashMap::new() })
     }
 
     fn listen(&mut self, mix: &[Vec<f32>; 2], samples: usize, stop: &dyn Fn() -> bool) -> Option<(B::T, usize)> {
@@ -339,9 +371,19 @@ impl<B: Backend> Nets<B> {
                 (place as u32, place.fract() as f32)
             })
             .collect();
-        let rotary = self.encoder_rotary.entry(steps).or_insert_with(|| self.encoder.rotary(&self.on, steps));
+        let mut fetched = None;
+        if let Some(file) = &self.encoder_file {
+            self.on.clear();
+            fetched = Some(Encoder::load(file, self.encoder_shape, &self.on).expect("it did before"));
+        }
+        let encoder = self.encoder.as_ref().or(fetched.as_ref())?;
+        let rotary = self.encoder_rotary.entry(steps).or_insert_with(|| encoder.rotary(&self.on, steps));
         debug_assert_eq!(rotary.positions, steps * PATCHES);
-        Some((self.encoder.run(&self.on, &mel, rotary, &at, stop)?, frames))
+        let features = encoder.run(&self.on, &mel, rotary, &at, stop)?;
+        if fetched.take().is_some() {
+            self.on.clear();
+        }
+        Some((features, frames))
     }
 }
 
@@ -442,6 +484,7 @@ where
             // Refinement starts from equal shares of the song.
             let mut sources: Vec<Vec<f32>> = (0..inputs * 2).map(|i| mix[i % 2].iter().map(|x| x * share).collect()).collect();
             for pass in 0..passes {
+                self.on.retune();
                 let spectra: Spectra = sources.iter().map(|s| dsp::stft(s)).collect();
                 let wide = pad(inputs * 4);
                 let mut packed = vec![0f32; pad(frames) * pad(BINS) * wide];

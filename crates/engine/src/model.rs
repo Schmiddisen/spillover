@@ -204,6 +204,25 @@ impl Model {
         std::iter::once(self.encoder().1).chain(self.separators().1.iter().map(|(_, w)| *w))
     }
 
+    /// Bytes a graphics card should have to keep all of it there, with room for the desktop.
+    /// Smaller ones get the encoder anew for every chunk.
+    pub fn memory(self) -> u64 {
+        match self {
+            Model::Small => 2_700_000_000,
+            Model::Large => 5_700_000_000,
+        }
+    }
+
+    /// Bytes of graphics memory it was seen to use, with all of it there or taking turns.
+    pub fn uses(self, turns: bool) -> u64 {
+        match (self, turns) {
+            (Model::Small, false) => 2_300_000_000,
+            (Model::Small, true) => 1_400_000_000,
+            (Model::Large, false) => 4_400_000_000,
+            (Model::Large, true) => 2_600_000_000,
+        }
+    }
+
     pub fn default_quality(self) -> Quality {
         match self {
             Model::Small => Quality::High,
