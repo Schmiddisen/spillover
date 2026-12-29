@@ -21,14 +21,15 @@ Drop a song and get four WAV files to drag into your DAW. Everything runs on you
 | One-time download | 1.8 GB | 4.1 GB |
 | GPU memory, typical | 2.3 GB | 4.4 GB |
 | GPU memory, minimum (slower) | 1.4 GB | 2.6 GB |
-| 3 minute song, RTX 3090 | 15 s | 2½ min (medium), 7 min (high), 14 min (highest) |
-| The same on an RX 9070 XT | 20 s | 15 min (highest) |
-| The same on an RTX 5070 | 25 s | 4 min (medium) |
-| The same on an M4 MacBook Air | 2½ min | 38 min (medium) |
-| The same on a GTX 970 | 4½ min | not tested |
-| The same on an M1 Mac | about 7 min | not tested |
-| The same on a Ryzen 7 5700X3D | 9 min | hours |
-| The same on a Core i7-3770 | 2½ hours | ∞ |
+| Time for a 3 minute song | | |
+| &emsp;RTX 3090 | 15 s | 2½ min (medium), 7 min (high), 14 min (highest) |
+| &emsp;RX 9070 XT | 20 s | 15 min (highest) |
+| &emsp;RTX 5070 | 25 s | 4 min (medium) |
+| &emsp;M4 MacBook Air | 2½ min | 38 min (medium) |
+| &emsp;GTX 970 | 4½ min | not tested |
+| &emsp;M1 Mac | about 7 min | not tested |
+| &emsp;Ryzen 7 5700X3D | 9 min | hours |
+| &emsp;Core i7-3770 | 2½ hours | ∞ |
 
 Small is the right one for nearly every song. Large is for difficult ones, and not always better.
 
