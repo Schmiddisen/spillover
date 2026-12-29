@@ -28,6 +28,7 @@ a { color: inherit; text-decoration-color: rgb(236 233 223 / .45); text-underlin
 a:hover { text-decoration-color: var(--lamp); }
 :focus-visible { outline: 2px solid var(--lamp); outline-offset: 3px; border-radius: 5px; }
 .note { font-size: .9375rem; color: var(--quiet); line-height: 1.5; }
+.replay { margin-top: 14px; }
 .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 
 .top { display: flex; align-items: center; justify-content: space-between; padding: 20px 0; }
