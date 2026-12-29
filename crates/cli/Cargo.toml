@@ -1,0 +1,11 @@
+[package]
+name = "spillover-cli"
+description = "Splits songs into stems on the command line"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+spillover-engine.workspace = true
+spillover-models.workspace = true

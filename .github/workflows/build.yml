@@ -1,0 +1,54 @@
+name: Build
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+    paths-ignore: ["docs/**", "**.md"]
+  pull_request:
+  workflow_dispatch:
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-22.04, name: linux-x64 }
+          - { os: windows-latest, name: windows-x64 }
+          - { os: macos-latest, name: macos-arm64 }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev pkg-config
+      - run: rustup component add clippy
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo test --release --locked
+      - run: cargo build --release --locked
+      - name: Collect
+        shell: bash
+        run: |
+          mkdir out
+          cp LICENSE-MIT crates/app/assets/OFL.txt out/
+          if [ "$RUNNER_OS" = Windows ]; then
+            cp target/release/spillover.exe target/release/spillover-cli.exe out/
+          elif [ "$RUNNER_OS" = macOS ]; then
+            app=out/Spillover.app/Contents
+            mkdir -p $app/MacOS $app/Resources
+            cp target/release/spillover $app/MacOS/
+            cp packaging/Info.plist $app/
+            cp packaging/spillover.icns $app/Resources/
+            codesign --force --deep --sign - out/Spillover.app
+            cp target/release/spillover-cli out/
+          else
+            cp target/release/spillover target/release/spillover-cli packaging/spillover.desktop crates/app/assets/icon.png out/
+          fi
+          tar -czf spillover-${{ matrix.name }}.tar.gz -C out .
+      - uses: actions/upload-artifact@v7
+        with:
+          name: spillover-${{ matrix.name }}
+          path: spillover-${{ matrix.name }}.tar.gz

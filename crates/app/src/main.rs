@@ -1,0 +1,43 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
+mod app;
+mod bank;
+mod burn;
+mod desktop;
+mod genie;
+mod glyphs;
+mod haze;
+mod job;
+mod lens;
+mod litter;
+mod motion;
+mod player;
+mod settings;
+mod setup;
+mod stage;
+mod tank;
+mod theme;
+mod update;
+mod widgets;
+
+use eframe::egui;
+
+fn main() -> eframe::Result {
+    let settings = settings::Settings::load(&settings::config_file());
+    let songs = std::env::args_os().skip(1).filter_map(|p| std::path::absolute(p).ok()).filter(|p| p.exists()).collect();
+    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")).unwrap_or_default();
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("Spillover")
+            .with_app_id("spillover")
+            .with_icon(icon)
+            .with_inner_size(settings.window)
+            .with_min_inner_size(settings::LEAST)
+            .with_drag_and_drop(true),
+        renderer: eframe::Renderer::Glow,
+        multisampling: 4,
+        persist_window: false,
+        ..Default::default()
+    };
+    eframe::run_native("Spillover", options, Box::new(move |cc| Ok(Box::new(app::App::new(cc, settings, songs)))))
+}

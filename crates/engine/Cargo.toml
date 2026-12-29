@@ -1,0 +1,21 @@
+[package]
+name = "spillover-engine"
+description = "Stem Fission in Rust: splits songs into vocals, drums, bass and the rest, on GPU or CPU"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+bytemuck = "1.25"
+gemm = { version = "0.19", default-features = false, features = ["std"] }
+half = { version = "2.7", features = ["bytemuck"] }
+memmap2 = "0.9"
+pollster = "0.4"
+rayon = "1.12"
+realfft = "3.5"
+symphonia = { version = "0.5.5", default-features = false, features = ["aac", "adpcm", "aiff", "alac", "caf", "flac", "isomp4", "mkv", "mp1", "mp2", "mp3", "ogg", "pcm", "vorbis", "wav"] }
+wgpu = { version = "31", default-features = false, features = ["std", "wgsl", "vulkan", "metal", "dx12"] }
+
+[dev-dependencies]
+naga = { version = "31", features = ["wgsl-in", "spv-out", "msl-out", "hlsl-out"] }

@@ -1,0 +1,15 @@
+[package]
+name = "spillover-models"
+description = "Finds and fetches the weights of Stem Fission"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+spillover-engine.workspace = true
+dirs = "6"
+ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
+# Only to choose ring, which is far smaller than the usual cryptography.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+ring = "0.17"

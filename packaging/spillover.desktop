@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Spillover
+Comment=Split songs into vocals, drums, bass and the rest
+Exec=spillover %F
+Icon=spillover
+StartupNotify=true
+StartupWMClass=spillover
+Categories=AudioVideo;Audio;Music;
+MimeType=audio/x-wav;audio/flac;audio/mpeg;audio/x-aiff;audio/ogg;audio/mp4;

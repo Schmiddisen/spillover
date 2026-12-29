@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Spillover, a stem splitter for Windows, macOS and Linux</title>
+<meta name="description" content="Splits songs into vocals, drums, bass and the rest on your own computer. Open source.">
+<link rel="canonical" href="https://spillover.igerman.cc/">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="Spillover">
+<meta property="og:title" content="Spillover, a stem splitter for Windows, macOS and Linux">
+<meta property="og:description" content="Splits songs into vocals, drums, bass and the rest on your own computer. Open source.">
+<meta property="og:url" content="https://spillover.igerman.cc/">
+<meta property="og:image" content="https://spillover.igerman.cc/share.jpg">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="The Spillover window: a song as coloured lamps, and its four stems below.">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="theme-color" content="#484c4d">
+<link rel="icon" href="icon.png">
+<link rel="apple-touch-icon" href="touch-icon.png">
+<link rel="preload" href="fonts/fira-sans.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="fonts/roboto-condensed.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="style.css?v=968213695">
+<script type="application/ld+json">{"@context":"https://schema.org","@graph":[{"@type":"SoftwareApplication","name":"Spillover","url":"https://spillover.igerman.cc/","description":"Splits songs into vocals, drums, bass and the rest on your own computer. Open source.","applicationCategory":"MultimediaApplication","operatingSystem":"Windows 10, macOS 11, Linux","softwareVersion":"0.1.0","isAccessibleForFree":true,"license":"https://opensource.org/license/mit","offers":{"@type":"Offer","price":"0","priceCurrency":"USD"},"image":"https://spillover.igerman.cc/share.jpg","screenshot":"https://spillover.igerman.cc/window.webp","author":{"@type":"Person","name":"iGerman","url":"https://igerman.cc"}},{"@type":"FAQPage","mainEntity":[{"@type":"Question","name":"How good are the stems?","acceptedAnswer":{"@type":"Answer","text":"IMO, very! They come from Stem Fission by Facebook Research. Large is the better of its two models."}},{"@type":"Question","name":"Are my songs uploaded?","acceptedAnswer":{"@type":"Answer","text":"No. Spillover only goes online to download a model and to look for updates, which you can turn off."}},{"@type":"Question","name":"Will it run on my graphics card?","acceptedAnswer":{"@type":"Answer","text":"It should on anything with Vulkan, Metal or Direct3D 12 and enough memory, but I have only tested an RTX 3090 and an M1. If it does not, the processor takes over. Tell me how it goes."}},{"@type":"Question","name":"Which files can I use?","acceptedAnswer":{"@type":"Answer","text":"WAV, AIFF, FLAC, MP3, Ogg, AAC and M4A. Stems are saved as WAV."}},{"@type":"Question","name":"What are the coloured dots?","acceptedAnswer":{"@type":"Answer","text":"Eight seconds of the song, with low notes at the bottom. The colour is who the network thinks is playing, asked again after every layer. Grey means undecided."}},{"@type":"Question","name":"Is there a command line version?","acceptedAnswer":{"@type":"Answer","text":"Yes, spillover-cli is in the download."}}]}]}</script>
+</head>
+<body>
+<header class="top">
+  <a class="brand" href="#main"><img src="icon.png" alt="" width="36" height="36">Spillover</a>
+  <nav><a href="#download">Download</a><a href="https://github.com/iGerman00/spillover">Source</a></nav>
+</header>
+
+<main id="main">
+<section class="hero">
+  <h1>Spillover splits songs into vocals, drums, bass and the rest</h1>
+  <div class="get">
+    <a class="button lit" id="get" href="#download">Download</a>
+    <p class="note">Free and open-source</p>
+  </div>
+</section>
+
+<section class="console" id="console" aria-label="A short tune being split into four stems">
+  <div class="lens well"><canvas id="lamps" aria-hidden="true"></canvas></div>
+  <div class="lanes">
+      <div class="lane" style="--c: var(--vocals)"><span class="name">Vocals</span><button type="button" class="key m" aria-label="Mute vocals" aria-pressed="false">M</button><button type="button" class="key s" aria-label="Solo vocals" aria-pressed="false">S</button><div class="well"><canvas aria-hidden="true"></canvas></div></div>
+      <div class="lane" style="--c: var(--drums)"><span class="name">Drums</span><button type="button" class="key m" aria-label="Mute drums" aria-pressed="false">M</button><button type="button" class="key s" aria-label="Solo drums" aria-pressed="false">S</button><div class="well"><canvas aria-hidden="true"></canvas></div></div>
+      <div class="lane" style="--c: var(--bass)"><span class="name">Bass</span><button type="button" class="key m" aria-label="Mute bass" aria-pressed="false">M</button><button type="button" class="key s" aria-label="Solo bass" aria-pressed="false">S</button><div class="well"><canvas aria-hidden="true"></canvas></div></div>
+      <div class="lane" style="--c: var(--other)"><span class="name">Other</span><button type="button" class="key m" aria-label="Mute other" aria-pressed="false">M</button><button type="button" class="key s" aria-label="Solo other" aria-pressed="false">S</button><div class="well"><canvas aria-hidden="true"></canvas></div></div>
+  </div>
+  <div class="deck">
+    <button type="button" class="button play" id="play" aria-label="Play"><svg viewBox="0 0 20 20" aria-hidden="true"><path class="tri" d="M6 4l10 6-10 6z"/><path class="bars" d="M5 4h3.5v12H5zM11.5 4H15v12h-3.5z"/></svg></button>
+    <span class="time"><b id="clock">0:00</b>0:08</span>
+    <span class="says" id="says"></span>
+    <button type="button" class="button" id="again">Replay</button>
+    <div class="tank"><canvas id="tank" aria-hidden="true"></canvas></div>
+  </div>
+  <canvas id="fall" aria-hidden="true"></canvas>
+</section>
+
+<section id="models">
+  <h2>Models</h2>
+  <p>Spillover downloads the one you pick when you first open it.</p>
+  <table class="versus">
+    <thead><tr><td></td><th scope="col">Small</th><th scope="col">Large</th></tr></thead>
+    <tbody>
+      <tr><th scope="row">Download</th><td>1.8 GB</td><td>4.1 GB</td></tr>
+      <tr><th scope="row">Graphics memory</th><td>4.3 GB</td><td>6.7 GB</td></tr>
+      <tr><th scope="row">3 minute song on an RTX 3090</th><td>15 seconds</td><td>2½ to 14 minutes</td></tr>
+      <tr><th scope="row">The same on an M1 Mac</th><td>about 7 minutes</td><td>not tested</td></tr>
+      <tr><th scope="row">The same on a Ryzen 7 5700X3D</th><td>9 minutes</td><td>hours</td></tr>
+    </tbody>
+  </table>
+</section>
+
+<section class="download" id="download">
+  <h2>Download</h2>
+  <div class="systems">
+    <div data-os="windows"><h3>Windows</h3><p>Windows 10 or later, 64-bit</p><a class="button" href="https://github.com/iGerman00/spillover/releases/latest/download/Spillover-windows-x64.zip">Download for Windows</a><p class="note">The app is not signed, so Windows will warn you. Choose More info, then Run anyway.</p></div>
+    <div data-os="mac"><h3>macOS</h3><p>macOS 11 or later, Apple silicon or Intel</p><a class="button" href="https://github.com/iGerman00/spillover/releases/latest/download/Spillover-macos.dmg">Download for macOS</a><p class="note">The app is not notarised, so macOS will block it once. Allow it in System Settings, under Privacy &amp; Security.</p></div>
+    <div data-os="linux"><h3>Linux</h3><p>64-bit, X11 or Wayland</p><a class="button" href="https://github.com/iGerman00/spillover/releases/latest/download/Spillover-linux-x64.tar.gz">Download for Linux</a><p class="note">Needs ALSA, and Vulkan for the graphics card.</p></div>
+  </div>
+</section>
+
+<section>
+  <h2>Questions</h2>
+  <dl>
+    <div><dt>How good are the stems?</dt><dd>IMO, very! They come from <a href="https://github.com/facebookresearch/stem-fission">Stem Fission</a> by Facebook Research. Large is the better of its two models.</dd></div>
+    <div><dt>Are my songs uploaded?</dt><dd>No. Spillover only goes online to download a model and to look for updates, which you can turn off.</dd></div>
+    <div><dt>Will it run on my graphics card?</dt><dd>It should on anything with Vulkan, Metal or Direct3D 12 and enough memory, but I have only tested an RTX 3090 and an M1. If it does not, the processor takes over. <a href="https://github.com/iGerman00/spillover/issues">Tell me</a> how it goes.</dd></div>
+    <div><dt>Which files can I use?</dt><dd>WAV, AIFF, FLAC, MP3, Ogg, AAC and M4A. Stems are saved as WAV.</dd></div>
+    <div><dt>What are the coloured dots?</dt><dd>Eight seconds of the song, with low notes at the bottom. The colour is who the network thinks is playing, asked again after every layer. Grey means undecided.</dd></div>
+    <div><dt>Is there a command line version?</dt><dd>Yes, <code>spillover-cli</code> is in the download.</dd></div>
+  </dl>
+</section>
+</main>
+
+<footer>
+  <p>MIT licence. Made by <a href="https://igerman.cc">iGerman</a>. See also <a href="https://needle.igerman.cc">Needle</a>. This page counts visits, without cookies.</p>
+</footer>
+<canvas id="puddle" aria-hidden="true"></canvas>
+<script>window.demo={"sure":[0.53,0.5,0.46,0.57,0.46,0.88,0.51,0.71,0.82],"peaks":[[4,5,6,17,28,30,26,23,18,15,11,10,9,6,8,25,26,25,22,11,8,2,1,15,24,29,30,34,28,27,29,26,25,25,27,23,26,20,24,18,17,15,14,13,14,11,4,3,3,4,4,10,15,17,18,30,27,22,21,21,22,25,21,23,21,21,21,19,19,6,2,2,3,3,3,7,17,30,31,31,30,23,22,14,11,9,1,3,1,8,25,24,23,19,12,9,2,1,10,26,28,26,22,20,18,14,14,2,5,14,16,20,28,32,32,30,26,26,25,30,29,21,14,11,10,12,12,10,10,10,6,6,7,5,3,3,2,2,5,4,2,2,2,2,3,3,2,1,1,1,8,7,6,16,32,28,27,21,17,12,8,8,6,4,10,26,26,23,21,10,5,1,1,12,20,24,25,27,26,30,26,23,25,23,23,22,21,15,17,16,15,13,12,14,14,9,4,3,5,6,4,5,14,18,21,29,26,29,33,25,25,20,24,20,25,24,20,26,18,23,17,7,3,3,2,6,6,13,28,26,21,15,11,9,6,19,29,25,22,13,11,4,3,3,4,3,24,31,25,18,15,11,7,9,24,26,22,20,13,7,2,2,11,19,25,23,26,29,28,33,24,20,15,13,10,10,2,3,4,4,9,15,20,28,30,29,32,24,25,23,20,23,19,21,18,15,2,2,4,3],[82,52,38,35,29,34,28,15,12,42,26,11,6,4,28,22,7,2,78,70,52,31,21,13,27,11,5,2,48,30,27,18,72,66,55,39,31,51,41,21,15,10,19,22,11,7,75,82,52,39,32,25,34,29,15,11,76,57,36,27,21,24,22,9,3,38,29,9,2,1,1,21,9,2,5,85,52,38,31,24,32,27,15,11,49,29,11,6,5,75,60,39,31,78,75,57,35,30,19,25,15,9,5,44,36,26,23,15,23,16,7,5,40,27,8,2,1,22,20,9,2,78,74,51,41,31,25,31,28,15,11,76,57,37,26,21,25,17,6,4,93,63,46,35,29,23,30,22,14,11,82,59,36,33,28,37,28,15,12,42,25,12,7,4,19,21,5,2,75,84,47,30,21,12,29,11,5,2,53,34,29,21,83,63,51,39,30,62,38,21,16,10,32,24,13,7,73,75,55,40,31,25,36,23,17,11,78,63,37,27,21,24,22,6,3,41,28,9,2,1,1,23,8,3,4,79,51,40,31,25,35,24,16,12,50,30,12,7,4,75,54,40,31,76,71,57,36,28,19,29,15,9,6,48,41,25,20,16,23,16,9,5,42,26,8,2,1,18,21,7,2,77,76,50,40,31,25,33,24,16,11,75,51,37,26,20,29,18,8,3,92,71,56,46,34,53,49,44,29,21],[23,22,23,24,24,24,23,22,23,23,23,22,22,4,21,22,22,21,22,21,23,16,0,0,0,0,0,0,22,22,23,22,20,19,20,19,0,16,22,22,22,22,24,22,21,2,0,0,0,0,0,15,21,21,22,22,23,23,22,21,21,21,17,0,0,17,20,19,20,20,21,21,22,3,1,22,21,21,20,22,22,23,22,21,21,21,21,21,1,23,23,22,23,22,22,23,14,0,0,0,0,0,0,20,21,21,20,20,20,20,17,0,16,24,22,22,22,22,22,21,0,0,0,0,0,0,15,24,23,23,23,21,22,22,22,23,23,16,0,0,13,22,22,22,22,22,22,23,1,1,18,21,22,22,22,23,23,24,24,24,24,23,22,5,21,22,22,21,21,22,22,15,0,0,0,0,0,1,19,18,17,18,19,19,19,16,0,17,19,19,19,19,20,20,19,1,0,0,0,0,0,17,22,23,23,23,22,21,21,20,21,20,17,1,0,20,19,19,18,17,19,19,20,3,2,21,22,23,22,23,24,23,23,22,21,20,21,21,6,20,21,21,19,20,21,23,15,0,0,0,0,0,1,18,19,20,20,20,19,19,19,0,15,21,21,21,20,20,19,21,1,0,0,0,0,0,15,23,23,22,22,22,22,22,22,21,21,21,0,0,14,19,20,21,20,21,21,22,2,2],[14,13,14,17,28,30,29,28,31,27,27,27,27,17,24,26,29,22,26,25,23,19,23,27,26,29,31,27,30,27,25,21,28,34,29,27,23,22,22,22,22,22,36,27,27,29,31,27,31,24,22,29,26,25,24,20,26,20,20,21,23,28,26,27,27,29,35,27,30,24,30,29,28,23,11,13,15,18,20,21,33,30,27,28,28,25,23,27,24,33,30,27,23,22,21,21,24,17,32,33,31,26,26,30,33,32,27,21,32,27,28,21,23,19,19,19,24,30,23,22,25,22,22,23,22,26,31,30,27,26,24,19,20,20,17,21,26,28,22,22,23,28,21,24,23,27,34,29,23,10,14,12,13,16,27,28,26,24,25,34,35,31,23,22,28,25,20,21,21,21,21,25,31,36,35,32,29,27,27,28,23,23,23,25,27,26,27,23,19,17,15,19,29,27,26,24,26,32,30,28,28,28,29,28,28,28,26,26,19,17,19,26,23,19,21,31,30,29,22,23,32,32,29,24,12,13,13,16,18,27,28,29,26,22,24,23,23,24,26,30,30,28,24,24,21,22,20,21,32,32,30,28,29,33,28,25,24,24,31,29,29,27,24,21,21,22,23,25,24,24,24,29,27,25,28,28,28,36,31,28,26,25,24,22,21,23,27,24,23,21,27,24,25,24,23,31,27,23,20,10]]}</script>
+<script src="spillover.js?v=2054903477"></script>
+<!-- The counter is shared with igerman.cc, so the page says which site it is. -->
+<script>window.goatcounter = { path: p => location.host + p };</script>
+<script data-goatcounter="https://statistics.igerman.cc/count"
+        async src="//statistics.igerman.cc/count.js"></script>
+</body>
+</html>
