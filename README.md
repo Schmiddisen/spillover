@@ -27,7 +27,7 @@ Drop a song and get four WAV files to drag into your DAW. Everything runs on you
 | &emsp;RTX 5070 | 25 s | 4 min (medium) |
 | &emsp;M4 MacBook Air | 2½ min | 38 min (medium) |
 | &emsp;GTX 970 | 4½ min | not tested |
-| &emsp;M1 Mac | about 7 min | not tested |
+| &emsp;M1 MacBook Air | about 7 min | not tested |
 | &emsp;Ryzen 7 5700X3D | 9 min | hours |
 | &emsp;Core i7-3770 | 2½ hours | ∞ |
 
