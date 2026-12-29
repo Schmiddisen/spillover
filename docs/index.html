@@ -21,7 +21,7 @@
 <link rel="apple-touch-icon" href="touch-icon.png">
 <link rel="preload" href="fonts/fira-sans.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="preload" href="fonts/roboto-condensed.woff2" as="font" type="font/woff2" crossorigin>
-<link rel="stylesheet" href="style.css?v=2281043645">
+<link rel="stylesheet" href="style.css?v=1023936989">
 <script type="application/ld+json">{"@context":"https://schema.org","@graph":[{"@type":"SoftwareApplication","name":"Spillover","url":"https://spillover.igerman.cc/","description":"Splits songs into vocals, drums, bass and the rest on your own computer. Open source.","applicationCategory":"MultimediaApplication","operatingSystem":"Windows 10, macOS 11, Linux","softwareVersion":"1.1.0","isAccessibleForFree":true,"license":"https://opensource.org/license/mit","offers":{"@type":"Offer","price":"0","priceCurrency":"USD"},"image":"https://spillover.igerman.cc/share.jpg","screenshot":"https://spillover.igerman.cc/window.webp","author":{"@type":"Person","name":"iGerman","url":"https://igerman.cc"}},{"@type":"FAQPage","mainEntity":[{"@type":"Question","name":"How good are the stems?","acceptedAnswer":{"@type":"Answer","text":"IMO, very! They come from Stem Fission by Facebook Research."}},{"@type":"Question","name":"Are my songs uploaded?","acceptedAnswer":{"@type":"Answer","text":"No. Spillover only goes online to download a model and to look for updates, which you can turn off."}},{"@type":"Question","name":"Will it run on my graphics card?","acceptedAnswer":{"@type":"Answer","text":"It should on anything with Vulkan, Metal or Direct3D 12 and enough memory, but I have only tested an RTX 3090 and an M1. People report that an RTX 5070, a GTX 970 and an RX 9070 XT work, too. If it does not, the processor takes over. Tell me how it goes."}},{"@type":"Question","name":"Which files can I use?","acceptedAnswer":{"@type":"Answer","text":"WAV, AIFF, FLAC, MP3, Ogg, AAC and M4A. Stems are saved as WAV."}},{"@type":"Question","name":"What are the coloured dots?","acceptedAnswer":{"@type":"Answer","text":"Eight seconds of the song, with low notes at the bottom. The colour is who the network thinks is playing, asked again after every layer. Grey means undecided."}},{"@type":"Question","name":"Is there a command line version?","acceptedAnswer":{"@type":"Answer","text":"Yes, spillover-cli is in the download."}}]}]}</script>
 </head>
 <body>
@@ -65,16 +65,16 @@
     <thead><tr><td></td><th scope="col">Small</th><th scope="col">Large</th></tr></thead>
     <tbody>
       <tr><th scope="row">Download</th><td>1.8 GB</td><td>4.1 GB</td></tr>
-      <tr><th scope="row">Graphics memory, typical</th><td>2.3 GB</td><td>4.4 GB</td></tr>
-      <tr><th scope="row">Graphics memory, minimum (slower)</th><td>1.4 GB</td><td>2.6 GB</td></tr>
-      <tr><th scope="rowgroup" colspan="3">Time for a 3 minute song</th></tr>
-      <tr class="in"><th scope="row">RTX 3090</th><td>15 seconds</td><td>2½ to 14 minutes</td></tr>
-      <tr class="in"><th scope="row">RX 9070 XT</th><td>20 seconds</td><td>up to 15 minutes</td></tr>
-      <tr class="in"><th scope="row">RTX 5070</th><td>25 seconds</td><td>4 minutes or more</td></tr>
-      <tr class="in"><th scope="row">M4 MacBook Air</th><td>2½ minutes</td><td>38 minutes or more</td></tr>
-      <tr class="in"><th scope="row">GTX 970</th><td>4½ minutes</td><td>not tested</td></tr>
-      <tr class="in"><th scope="row">M1 Mac</th><td>about 7 minutes</td><td>not tested</td></tr>
-      <tr class="in"><th scope="row">Ryzen 7 5700X3D</th><td>9 minutes</td><td>hours</td></tr>
+      <tr><th scope="row">GPU memory</th><td>2.3 GB</td><td>4.4 GB</td></tr>
+      <tr class="in"><th scope="row">Minimum (slower)</th><td>1.4 GB</td><td>2.6 GB</td></tr>
+      <tr><th scope="rowgroup" colspan="3">3 minute song</th></tr>
+      <tr class="in"><th scope="row">RTX 3090</th><td>15 sec</td><td>2½–14 min</td></tr>
+      <tr class="in"><th scope="row">RX 9070 XT</th><td>20 sec</td><td>≤15 min</td></tr>
+      <tr class="in"><th scope="row">RTX 5070</th><td>25 sec</td><td>4+ min</td></tr>
+      <tr class="in"><th scope="row">M4 MacBook Air</th><td>2½ min</td><td>38+ min</td></tr>
+      <tr class="in"><th scope="row">GTX 970</th><td>4½ min</td><td>?</td></tr>
+      <tr class="in"><th scope="row">M1 Mac</th><td>7 min</td><td>?</td></tr>
+      <tr class="in"><th scope="row">Ryzen 7 5700X3D</th><td>9 min</td><td>hours</td></tr>
       <tr class="in"><th scope="row">Core i7-3770</th><td>2½ hours</td><td>∞</td></tr>
     </tbody>
   </table>
