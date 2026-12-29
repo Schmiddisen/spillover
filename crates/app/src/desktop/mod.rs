@@ -146,7 +146,7 @@ pub fn uri_list(paths: &[PathBuf]) -> String {
 }
 
 /// Files named in dropped or pasted text: `file://` links or plain full paths.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", all(test, unix)))]
 pub fn paths_in(text: &str) -> Vec<PathBuf> {
     text.lines()
         .map(|l| l.trim_matches(['\0', ' ', '\r', '"', '\'']))
@@ -159,7 +159,7 @@ pub fn paths_in(text: &str) -> Vec<PathBuf> {
         .collect()
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", all(test, unix)))]
 fn unescape(s: &str) -> PathBuf {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
@@ -169,16 +169,8 @@ fn unescape(s: &str) -> PathBuf {
         out.push(hex.unwrap_or(b[i]));
         i += if hex.is_some() { 3 } else { 1 };
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::ffi::OsStringExt;
-        std::ffi::OsString::from_vec(out).into()
-    }
-    #[cfg(not(unix))]
-    {
-        // file:///C:/Samples
-        String::from_utf8_lossy(&out).trim_start_matches('/').into()
-    }
+    use std::os::unix::ffi::OsStringExt;
+    std::ffi::OsString::from_vec(out).into()
 }
 
 #[cfg(all(test, unix))]
