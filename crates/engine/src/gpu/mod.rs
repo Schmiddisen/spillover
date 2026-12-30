@@ -4,6 +4,7 @@
 //! and Direct3D 12. Matrix products use the matrix units of recent GPUs
 //! ("cooperative matrices"); GPUs without them get plain shaders.
 
+pub mod bench;
 mod shader;
 
 use std::cell::{Cell, RefCell};
@@ -107,6 +108,9 @@ unsafe impl Send for Tensor {}
 impl Gpu {
     /// The best GPU here, and its name.
     pub fn open() -> Result<(Self, String), Error> {
+        if let Some(folder) = std::env::var_os("SPILLOVER_KERNELS") {
+            *shader::SWAP.write().unwrap_or_else(|e| e.into_inner()) = Some(folder.into());
+        }
         let instance = wgpu::Instance::default();
         let adapters = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::PRIMARY));
         // Part of the name of the one to use, if the choice below is wrong.
@@ -181,6 +185,12 @@ impl Gpu {
         gpu.turn.set(speed * TURN);
         gpu.cool.set(speed * TURN);
         Ok((gpu, info.name))
+    }
+
+    /// What decides which shaders run, for people.
+    pub fn about(&self) -> String {
+        let units = self.able.tile.map_or("no matrix units".into(), |(t, wide)| format!("matrix units of {t} by {t}, sums in {} bits", if wide { 32 } else { 16 }));
+        format!("{}, {units}, {} KB shared by a workgroup", if self.able.half { "16-bit floats" } else { "32-bit floats only" }, self.device.limits().max_compute_workgroup_storage_size / 1024)
     }
 
     /// Tries the shaders on a few numbers. Matrix units that fail or give wrong answers are

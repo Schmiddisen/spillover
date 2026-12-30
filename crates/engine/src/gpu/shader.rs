@@ -124,6 +124,15 @@ impl Abilities {
     }
 }
 
+/// A folder of shaders to use instead of the built-in ones of the same name, for trying out
+/// faster kernels without a build. Set by `bench` and SPILLOVER_KERNELS.
+pub static SWAP: std::sync::RwLock<Option<std::path::PathBuf>> = std::sync::RwLock::new(None);
+
+fn swapped(kernel: &str) -> Option<String> {
+    let folder = SWAP.read().unwrap_or_else(|e| e.into_inner());
+    std::fs::read_to_string(folder.as_ref()?.join(kernel).with_extension("wgsl")).ok()
+}
+
 fn source(kernel: &str) -> &'static str {
     match kernel {
         "matmul" => include_str!("matmul.wgsl"),
@@ -174,7 +183,8 @@ pub fn build(kernel: &str, flags: &[&str], numbers: &[(&str, u32)], able: &Abili
     }
     out += include_str!("common.wgsl");
     let place = if flags.contains(&"COPY") { "x" } else { "y" };
-    for line in source(kernel).lines() {
+    let swapped = swapped(kernel);
+    for line in swapped.as_deref().unwrap_or_else(|| source(kernel)).lines() {
         let bare = line.trim_start();
         if let Some(rest) = bare.strip_prefix("//?") {
             let (flag, code) = rest.split_once(' ').unwrap_or((rest, ""));
