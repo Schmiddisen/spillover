@@ -1,7 +1,7 @@
 //! Finds the networks' weights on disk, and fetches them when asked to.
 
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{RecvTimeoutError, sync_channel};
@@ -128,10 +128,11 @@ fn fetch(folder: &Path, sources: &mut [Source], w: Weights, shared: &Shared, bef
     let disk = |e: std::io::Error| format!("The model cannot be saved: {e}");
     std::fs::create_dir_all(folder).map_err(disk)?;
     let part = part(folder, w);
-    let mut file = OpenOptions::new().create(true).read(true).append(true).open(&part).map_err(disk)?;
-    let mut have = file.metadata().map_err(disk)?.len();
+    // Not in append mode, in which Windows refuses to empty a file.
+    let mut file = OpenOptions::new().create(true).truncate(false).read(true).write(true).open(&part).map_err(disk)?;
+    let mut have = file.seek(SeekFrom::End(0)).map_err(disk)?;
     if have > w.bytes {
-        file.set_len(0).map_err(disk)?;
+        empty(&mut file).map_err(disk)?;
         have = 0;
     }
     shared.have.store(before + have, Relaxed);
@@ -182,6 +183,11 @@ fn fetch(folder: &Path, sources: &mut [Source], w: Weights, shared: &Shared, bef
     std::fs::rename(&part, folder.join(w.file)).map_err(disk)
 }
 
+fn empty(file: &mut File) -> std::io::Result<()> {
+    file.set_len(0)?;
+    file.rewind()
+}
+
 enum Trouble {
     Net(String),
     Disk(std::io::Error),
@@ -223,7 +229,7 @@ fn transfer(file: &mut File, url: &str, have: &mut u64, size: u64, shared: &Shar
         }
         match arrive.recv_timeout(Duration::from_millis(100)) {
             Ok(Ok(Piece::Afresh)) => {
-                file.set_len(0).map_err(Trouble::Disk)?;
+                empty(file).map_err(Trouble::Disk)?;
                 *have = 0;
             }
             Ok(Ok(Piece::Bytes(bytes))) => {
@@ -301,6 +307,8 @@ mod tests {
         HangsHalfway,
         ClosesHalfway,
         SendsAPage,
+        /// Knows no ranges, so the second try starts over.
+        StartsOver,
     }
 
     fn serve(name: &'static str, body: &'static [u8], mood: Mood) -> Source {
@@ -316,7 +324,7 @@ mod tests {
                     .take_while(|l| !l.is_empty())
                     .find_map(|l| l.to_lowercase().strip_prefix("range: bytes=")?.strip_suffix('-')?.parse::<usize>().ok())
                     .unwrap_or(0);
-                let rest = &body[from..];
+                let rest = &body[if mood == Mood::StartsOver { 0 } else { from }..];
                 let half = &rest[..rest.len() / 2];
                 let sent = match mood {
                     Mood::Hangs => {
@@ -331,10 +339,11 @@ mod tests {
                         open.push(s);
                         continue;
                     }
-                    Mood::ClosesHalfway if i > 0 => rest,
+                    Mood::ClosesHalfway | Mood::StartsOver if i > 0 => rest,
                     _ => half,
                 };
-                let _ = write!(s, "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", rest.len());
+                let status = if mood == Mood::StartsOver { "200 OK" } else { "206 Partial Content" };
+                let _ = write!(s, "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", rest.len());
                 let _ = s.write_all(sent);
                 if mood == Mood::HangsHalfway {
                     open.push(s);
@@ -361,6 +370,11 @@ mod tests {
         let mut sources = [serve("one", BODY, Mood::ClosesHalfway)];
         fetch(&folder, &mut sources, weights("right.pt"), &Shared::default(), 0).unwrap();
         assert_eq!(std::fs::read(folder.join("right.pt")).unwrap(), BODY);
+        let mut again = [serve("two", BODY, Mood::StartsOver)];
+        std::fs::write(part(&folder, weights("again.pt")), [7; 99]).unwrap();
+        fetch(&folder, &mut again, weights("again.pt"), &Shared::default(), 0).unwrap();
+        assert_eq!(std::fs::read(folder.join("again.pt")).unwrap(), BODY);
+        std::fs::remove_file(folder.join("again.pt")).unwrap();
         let wrong = Weights { sha256: "00", ..weights("wrong.pt") };
         assert!(fetch(&folder, &mut sources, wrong, &Shared::default(), 0).is_err());
         assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1);
