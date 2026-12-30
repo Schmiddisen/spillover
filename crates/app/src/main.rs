@@ -4,6 +4,7 @@ mod app;
 mod bank;
 mod burn;
 mod desktop;
+mod export;
 mod genie;
 mod glyphs;
 mod haze;

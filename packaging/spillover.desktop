@@ -7,4 +7,4 @@ Icon=spillover
 StartupNotify=true
 StartupWMClass=spillover
 Categories=AudioVideo;Audio;Music;
-MimeType=audio/x-wav;audio/flac;audio/mpeg;audio/x-aiff;audio/ogg;audio/mp4;
+MimeType=audio/x-wav;audio/flac;audio/mpeg;audio/x-aiff;audio/ogg;audio/x-opus+ogg;audio/webm;audio/mp4;

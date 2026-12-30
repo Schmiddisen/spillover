@@ -24,7 +24,7 @@ Options:
                                         same. auto: low on small graphics cards [auto]
   -o, --output-dir <folder>             A folder per song goes in here [separated]
       --models <folder>                 Look for the weights here first
-      --download                        Fetch missing weights from Hugging Face
+      --download                        Fetch missing weights
   -h, --help
   -V, --version
 
@@ -211,7 +211,8 @@ fn fetch(model: Model) -> Result<(), String> {
             return end;
         }
         let gigabytes = |b: u64| b as f64 / 1e9;
-        progress.show(&format!("Fetching {}: {:.2} of {:.2} GB", model.name(), gigabytes(download.have()), gigabytes(download.total)));
+        let words = download.waits().unwrap_or_else(|| format!("Fetching {}: {:.2} of {:.2} GB", model.name(), gigabytes(download.have()), gigabytes(download.total)));
+        progress.show(&words);
         std::thread::sleep(Duration::from_millis(200));
     }
 }

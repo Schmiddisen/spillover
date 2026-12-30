@@ -15,8 +15,6 @@ pub const PATCH: (usize, usize) = (4, 16);
 /// Encoder tokens per time step.
 pub const PATCHES: usize = 8;
 
-pub const WEIGHTS_URL: &str = "https://huggingface.co/facebook/stem-fission/resolve/main";
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Stem {
     Vocals,

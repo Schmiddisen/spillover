@@ -167,7 +167,11 @@ impl App {
             Some((_, m)) => format!("Runs on your processor ({}), as there is no GPU to use", m.name),
             None => String::new(),
         };
-        ui.painter().with_clip_rect(foot.with_max_x(button.left() - 8.0)).text(foot.left_center(), Align2::LEFT_CENTER, device, body(12.5), QUIET);
+        let (words, color) = self.unfetched.clone().map_or((device, QUIET), |e| (e, LEGEND));
+        let mut job = egui::text::LayoutJob::simple(words, body(12.5), color, button.left() - 12.0 - foot.left());
+        job.wrap.max_rows = 2;
+        let words = ui.painter().layout_job(job);
+        ui.painter().galley(foot.left_center() - vec2(0.0, words.size().y / 2.0), words, color);
         let size = gigabytes(models::bytes(&self.missing));
         if self.button_at(ui, button, &format!("Download {size}"), true) {
             self.fetch_model(ui.ctx());
@@ -180,7 +184,11 @@ impl App {
         let (have, total) = (d.have(), d.total.max(1));
         let spent = since.elapsed().as_secs_f32();
         let rate = have.saturating_sub(*first) as f32 / spent.max(0.1);
-        let words = if have >= total {
+        let waits = d.waits();
+        let waiting = waits.is_some();
+        let words = if let Some(w) = waits {
+            w
+        } else if have >= total {
             "Checking that all of it arrived".into()
         } else if spent < 2.0 || rate < 1000.0 {
             format!("{} of {}", gigabytes(have), gigabytes(total))
@@ -189,7 +197,9 @@ impl App {
         };
         let p = ui.painter();
         p.text(rect.left_top() + vec2(0.0, 8.0), Align2::LEFT_CENTER, words, body(13.0), LEGEND);
-        p.text(rect.right_top() + vec2(0.0, 8.0), Align2::RIGHT_CENTER, "Songs can be dropped in already", body(12.5), QUIET);
+        if !waiting {
+            p.text(rect.right_top() + vec2(0.0, 8.0), Align2::RIGHT_CENTER, "Songs can be dropped in already", body(12.5), QUIET);
+        }
         let bar = Rect::from_min_max(pos2(rect.left(), rect.bottom() - 11.0), pos2(rect.right(), rect.bottom() - 4.0));
         p.rect_filled(bar, 3, if flat() { cap_face() } else { WELL });
         p.rect_filled(bar.with_max_x(egui::lerp(bar.x_range(), have as f32 / total as f32)), 3, LAMP);

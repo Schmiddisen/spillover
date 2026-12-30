@@ -3,21 +3,23 @@
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
+use std::ptr::NonNull;
 
 use symphonia::core::audio::{AudioBufferRef, SampleBuffer};
-use symphonia::core::codecs::{CODEC_TYPE_NULL, DecoderOptions};
+use symphonia::core::codecs::{CODEC_TYPE_NULL, CODEC_TYPE_OPUS, DecoderOptions};
 use symphonia::core::errors::Error as SymError;
-use symphonia::core::formats::FormatOptions;
+use symphonia::core::formats::{FormatOptions, FormatReader};
 use symphonia::core::io::{MediaSource, MediaSourceStream};
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
+use unsafe_libopus::{OpusMSDecoder, opus_multistream_decode_float, opus_multistream_decoder_create, opus_multistream_decoder_destroy};
 
 use crate::Error;
 
 /// File extensions the engine can open.
 pub const EXTENSIONS: &[&str] = &[
     "wav", "wave", "aif", "aiff", "aifc", "flac", "mp3", "ogg", "oga", "m4a", "aac", "mp4", "caf",
-    "mka",
+    "mka", "opus", "webm",
 ];
 
 pub fn is_supported(path: &Path) -> bool {
@@ -196,6 +198,10 @@ pub fn decode(path: &Path) -> Result<Audio, Error> {
         .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
         .ok_or_else(|| Error::Decode("no audio track".into()))?;
     let id = track.id;
+    if track.codec_params.codec == CODEC_TYPE_OPUS {
+        let head = track.codec_params.extra_data.clone().unwrap_or_default();
+        return opus(format.as_mut(), id, &head);
+    }
     let mut decoder = symphonia::default::get_codecs()
         .make(&track.codec_params, &DecoderOptions::default())
         .map_err(|e| Error::Decode(e.to_string()))?;
@@ -247,4 +253,100 @@ pub fn decode(path: &Path) -> Result<Audio, Error> {
         return Err(Error::Empty);
     }
     Ok(audio)
+}
+
+/// The reference decoder, which was translated from C as it is, pointers and all.
+struct Libopus(NonNull<OpusMSDecoder>);
+
+impl Libopus {
+    /// Gives two channels, each from the decoded channel that `sides` names.
+    fn new(rate: u32, streams: u8, coupled: u8, sides: [u8; 2]) -> Option<Self> {
+        let mut error = 0;
+        // SAFETY: the mapping has as many entries as there are channels; the rest is checked inside.
+        NonNull::new(unsafe { opus_multistream_decoder_create(rate as i32, 2, streams.into(), coupled.into(), sides.as_ptr(), &mut error) }).map(Self)
+    }
+
+    /// Frames written to `pcm`, left and right in turn.
+    fn decode(&mut self, packet: &[u8], pcm: &mut [f32]) -> Option<usize> {
+        // SAFETY: both lengths are those of the slices, and the decoder is ours alone.
+        let n = unsafe { opus_multistream_decode_float(self.0.as_ptr(), packet.as_ptr(), i32::try_from(packet.len()).ok()?, pcm.as_mut_ptr(), pcm.len() as i32 / 2, 0) };
+        usize::try_from(n).ok()
+    }
+}
+
+impl Drop for Libopus {
+    fn drop(&mut self) {
+        // SAFETY: it was made by the matching function and is not used again.
+        unsafe { opus_multistream_decoder_destroy(self.0.as_ptr()) }
+    }
+}
+
+/// Opus, which symphonia unpacks but cannot decode. `head` is laid out as in RFC 7845.
+fn opus(format: &mut dyn FormatReader, id: u32, head: &[u8]) -> Result<Audio, Error> {
+    const RATE: u32 = 48_000;
+    const LONGEST: usize = RATE as usize * 120 / 1000;
+    let bad = |e: &str| Error::Decode(e.into());
+    if head.len() < 19 || !head.starts_with(b"OpusHead") {
+        return Err(bad("its header is damaged"));
+    }
+    let channels = head[9] as usize;
+    let mut skip = u16::from_le_bytes([head[10], head[11]]) as usize;
+    let gain = 10f32.powf(i16::from_le_bytes([head[16], head[17]]) as f32 / 256.0 / 20.0);
+    // Left and right, wherever they are. With a centre, right comes third.
+    let (streams, coupled, sides) = match (head[18], channels) {
+        (0, 1) => (1, 0, [0, 0]),
+        (0, 2) => (1, 1, [0, 1]),
+        (1, 1..=8) if head.len() >= 21 + channels => {
+            let right = [0, 1, 2, 1, 2, 2, 2, 2][channels - 1];
+            (head[19], head[20], [head[21], head[21 + right]])
+        }
+        _ => return Err(bad("its channels are laid out in an unknown way")),
+    };
+    let mut decoder = Libopus::new(RATE, streams, coupled, sides).ok_or_else(|| bad("its header is damaged"))?;
+    let mut audio = Audio { rate: RATE, ..Default::default() };
+    let mut pcm = vec![0f32; LONGEST * 2];
+    // As above, a file that breaks off gives what it has.
+    while let Ok(packet) = format.next_packet() {
+        if packet.track_id() != id || packet.data.is_empty() {
+            continue;
+        }
+        // A damaged packet leaves a gap, so that the rest stays in time.
+        let n = decoder.decode(&packet.data, &mut pcm).unwrap_or_else(|| {
+            let n = (packet.dur as usize).min(LONGEST);
+            pcm[..n * 2].fill(0.0);
+            n
+        });
+        let from = skip.min(n);
+        skip -= from;
+        let to = n.saturating_sub(packet.trim_end as usize).max(from);
+        for frame in pcm[from * 2..to * 2].as_chunks::<2>().0 {
+            audio.channels[0].push(frame[0] * gain);
+            audio.channels[1].push(frame[1] * gain);
+        }
+    }
+    if audio.is_empty() { Err(Error::Empty) } else { Ok(audio) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opus_keeps_length_and_sides() {
+        let path = std::env::temp_dir().join(format!("spillover-tone-{}.opus", std::process::id()));
+        let mut file = include_bytes!("tone.opus").to_vec();
+        std::fs::write(&path, &file).unwrap();
+        let sound = decode(&path).unwrap();
+        assert_eq!((sound.rate, sound.len()), (48_000, 12_000));
+        let peak = |c: &[f32]| c[2000..10_000].iter().fold(0f32, |m, v| m.max(v.abs()));
+        let [left, right] = sound.channels.each_ref().map(|c| peak(c));
+        assert!((right / left - 0.5).abs() < 0.03, "{left} {right}");
+        let opposite = (2000..10_000).filter(|i| sound.channels[0][*i] * sound.channels[1][*i] <= 0.0).count();
+        assert!(opposite > 7800, "{opposite}");
+        // A file that breaks off gives what it has.
+        file.truncate(file.len() * 2 / 3);
+        std::fs::write(&path, &file).unwrap();
+        let _ = decode(&path);
+        std::fs::remove_file(&path).unwrap();
+    }
 }

@@ -16,6 +16,8 @@ epaint = { version = "0.38", default-features = false, features = ["color_fonts"
 fontdb = "0.24.0"
 ttf-parser = "0.25"
 cpal = "0.18"
+flacenc = { version = "0.5.1", default-features = false }
+mp3lame-encoder = "0.3"
 rfd = "0.18"
 opener = { version = "0.8", features = ["reveal"] }
 dirs = "6"

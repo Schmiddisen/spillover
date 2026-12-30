@@ -17,7 +17,8 @@ use crate::job::{Note, Order, Wake, Worker, stem_file};
 use crate::lens::{Film, Lens, TIMES};
 use crate::litter::Litter;
 use crate::motion::{Feel, Motion, QUICK};
-use crate::player::Player;
+use crate::export::{self, Format, Mix};
+use crate::player::{Player, gain};
 use crate::settings::{self, Settings};
 use crate::stage::{Growth, Spill, clock};
 use crate::tank::{self, Stir, Tank};
@@ -129,6 +130,7 @@ pub struct Strip {
 enum Choice {
     Songs(Vec<PathBuf>),
     Output(PathBuf),
+    Mix(Mix, PathBuf),
     Nothing,
 }
 
@@ -164,6 +166,8 @@ pub struct App {
     focused: bool,
     /// With when it began, and how much was there already.
     pub download: Option<(Download, Instant, u64)>,
+    /// Why the last download failed.
+    pub unfetched: Option<String>,
     /// How fast this computer is, on which device.
     pub machine: Option<(Device, Machine)>,
     pub measuring: Option<Receiver<(Device, Machine)>>,
@@ -176,6 +180,8 @@ pub struct App {
     /// Where the song plays. The player only says so every now and then.
     pub playhead: f64,
     choice: Option<Receiver<Choice>>,
+    /// A mix being saved, and what came of it in words.
+    saving: Option<Receiver<String>>,
     message: Option<(String, Instant)>,
     /// What the idle matrix says.
     sign: Option<&'static str>,
@@ -216,6 +222,7 @@ impl App {
             mixer: [Strip { level: 1.0, mute: false, solo: false }; 4],
             levels: [0.0; 4],
             download: None,
+            unfetched: None,
             machine: None,
             measuring: None,
             burn: Burn::default(),
@@ -225,6 +232,7 @@ impl App {
             eager: false,
             playhead: 0.0,
             choice: None,
+            saving: None,
             message: None,
             sign: None,
             hovering: false,
@@ -612,6 +620,7 @@ impl App {
         let d = Download::start(self.settings.model(), move || ctx.request_repaint());
         let first = d.kept;
         self.download = Some((d, Instant::now(), first));
+        self.unfetched = None;
     }
 
     pub fn choose_model(&mut self, model: Model) {
@@ -624,7 +633,7 @@ impl App {
     /// How loud each stem is, after mute and solo.
     pub fn gains(&self) -> [f32; 4] {
         let solo = self.mixer.iter().any(|s| s.solo);
-        self.mixer.map(|s| if s.mute || (solo && !s.solo) { 0.0 } else { s.level * s.level })
+        self.mixer.map(|s| if s.mute || (solo && !s.solo) { 0.0 } else { gain(s.level) })
     }
 
     /// Soloes a stem. `only` it, if asked, or none if it is that already.
@@ -686,6 +695,33 @@ impl App {
         self.ask(ctx, || {
             let dialog = rfd::FileDialog::new().set_title("Choose songs to split").add_filter("Sounds", spillover_engine::decode::EXTENSIONS);
             dialog.pick_files().map_or(Choice::Nothing, Choice::Songs)
+        });
+    }
+
+    fn choose_mix(&mut self, ctx: &egui::Context, format: Format) {
+        let Some((State::Done(folder), name)) = self.shown().map(|s| (s.state.clone(), s.name.clone())) else { return };
+        let mix = Mix { folder, gains: self.gains(), format };
+        self.ask(ctx, move || {
+            let name = format!("{}.{}", export::title(&name, mix.gains), format.extension());
+            let dialog = rfd::FileDialog::new().set_title("Save the mix").set_directory(&mix.folder).set_file_name(name).add_filter(format.name(), &[format.extension()]);
+            dialog.save_file().map_or(Choice::Nothing, |p| Choice::Mix(mix, p))
+        });
+    }
+
+    fn save_mix(&mut self, ctx: &egui::Context, mix: Mix, path: PathBuf) {
+        let (tell, hear) = channel();
+        self.saving = Some(hear);
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let words = match export::save(&mix, &path) {
+                Ok((path, down)) => {
+                    let quieter = if down > 0.05 { format!(", {down:.1} dB quieter so that it does not clip") } else { String::new() };
+                    format!("Saved {}{quieter}", path.file_name().unwrap_or_default().to_string_lossy())
+                }
+                Err(e) => format!("The mix could not be saved: {e}"),
+            };
+            let _ = tell.send(words);
+            ctx.request_repaint();
         });
     }
 
@@ -1041,10 +1077,13 @@ impl App {
             ui.add_space(12.0);
 
             let changed = self.shown().is_some_and(|s| s.made.is_some_and(|m| m != (self.settings.model(), self.settings.quality())));
-            let buttons = if done { 104.0 + 104.0 + if changed { 104.0 } else { 0.0 } } else if working { 84.0 } else { 0.0 };
-            let (words, _) = ui.allocate_exact_size(vec2((ui.available_width() - buttons).max(40.0), 44.0), Sense::hover());
+            let buttons = if done { 88.0 + 88.0 + 100.0 + if changed { 94.0 } else { 0.0 } } else if working { 84.0 } else { 0.0 };
+            let (words, _) = ui.allocate_exact_size(vec2((ui.available_width() - buttons).max(0.0), 44.0), Sense::hover());
             let p = ui.painter();
             let line = |text: String, font, color, y: f32| {
+                if words.width() < 40.0 {
+                    return;
+                }
                 let mut job = egui::text::LayoutJob::simple_singleline(text, font, color);
                 job.wrap = egui::text::TextWrapping::truncate_at_width(words.width());
                 let g = p.layout_job(job);
@@ -1062,13 +1101,14 @@ impl App {
                     }
                 });
             } else if done {
-                if changed && lamp_button(ui, &mut self.motion, vec2(96.0, 32.0), "Split again", true, LAMP).tip("With the model and quality chosen now. The files you have stay.").clicked() {
+                if changed && lamp_button(ui, &mut self.motion, vec2(86.0, 32.0), "Split again", true, LAMP).tip("With the model and quality chosen now. The files you have stay.").clicked() {
                     self.retry();
                 }
-                if lamp_button(ui, &mut self.motion, vec2(96.0, 32.0), "Show files", false, LAMP).clicked() {
+                if lamp_button(ui, &mut self.motion, vec2(80.0, 32.0), "Show files", false, LAMP).clicked() {
                     self.reveal();
                 }
-                let r = lamp_button(ui, &mut self.motion, vec2(96.0, 32.0), "Drag all four", false, LAMP);
+                self.mix_menu(ui);
+                let r = lamp_button(ui, &mut self.motion, vec2(92.0, 32.0), "Drag all four", false, LAMP);
                 let held = ui.interact(r.rect, r.id.with("held"), Sense::drag());
                 if held.drag_started() {
                     self.drag_out(&Stem::ALL, frame);
@@ -1076,6 +1116,34 @@ impl App {
                 held.on_hover_cursor(CursorIcon::Grab).tip("Drag all stems into another program");
             }
         });
+    }
+
+    /// The button that saves what is heard, and its choice of formats.
+    fn mix_menu(&mut self, ui: &mut Ui) {
+        const WIDTH: f32 = 250.0;
+        let silent = self.gains().iter().all(|g| *g == 0.0);
+        let free = self.saving.is_none() && self.choice.is_none() && !silent;
+        let text = if self.saving.is_some() { "Saving…" } else { "Save mix" };
+        let r = ui.add_enabled_ui(free, |ui| lamp_button(ui, &mut self.motion, vec2(80.0, 32.0), text, false, LAMP)).inner;
+        let r = r.on_disabled_hover_text(if silent { "All stems are silent" } else { "One moment" });
+        let popup = egui::Popup::menu(&r).gap(6.0).align(egui::RectAlign::TOP_END);
+        let mut chosen = None;
+        let shown = popup.show(|ui| {
+            ui.set_width(WIDTH);
+            ui.label(egui::RichText::new("The stems as they are set, in one file").font(legend(12.5)).color(QUIET));
+            for format in Format::ALL {
+                ui.horizontal(|ui| {
+                    if lamp_button(ui, &mut self.motion, vec2(70.0, 28.0), format.name(), false, LAMP).clicked() {
+                        chosen = Some(format);
+                    }
+                    ui.label(egui::RichText::new(format.about()).font(body(12.5)).color(QUIET));
+                });
+            }
+        });
+        self.genie.pop(&mut self.motion, &r, shown);
+        if let Some(format) = chosen {
+            self.choose_mix(ui.ctx(), format);
+        }
     }
 
     /// How much of each stem there is around the playhead, as parts of a full tank.
@@ -1201,8 +1269,20 @@ impl App {
             match choice {
                 Choice::Songs(p) => self.add(p),
                 Choice::Output(p) => self.settings.output = p,
+                Choice::Mix(mix, path) => self.save_mix(ctx, mix, path),
                 Choice::Nothing => {}
             }
+        }
+        match self.saving.as_ref().map(|s| s.try_recv()) {
+            Some(Ok(words)) => {
+                self.saving = None;
+                self.say(words);
+            }
+            Some(Err(TryRecvError::Disconnected)) => {
+                self.saving = None;
+                self.say("The mix could not be saved");
+            }
+            _ => {}
         }
         match self.measuring.as_ref().map(|m| m.try_recv()) {
             Some(Ok(found)) => (self.machine, self.measuring) = (Some(found), None),
@@ -1217,7 +1297,7 @@ impl App {
                 match end {
                     Ok(()) if self.songs.is_empty() => self.say("Ready. Drop a song anywhere."),
                     Ok(()) => {}
-                    Err(e) => self.say(e),
+                    Err(e) => self.unfetched = Some(e),
                 }
             }
         }
@@ -1427,6 +1507,9 @@ impl eframe::App for App {
         self.desktop.close();
         let _ = self.settings.save(&settings::config_file());
         self.download = None;
+        if let Some(saving) = self.saving.take() {
+            let _ = saving.recv_timeout(Duration::from_secs(20));
+        }
         // Leaving in the middle of work on the GPU can upset its driver.
         if self.run.is_some() {
             self.worker.stop();

@@ -216,6 +216,12 @@ fn hurry() {
     }
 }
 
+/// What a fader at `place`, 0..1, multiplies sound with. Cubic, as that comes close to
+/// how loud things seem.
+pub fn gain(place: f32) -> f32 {
+    place * place * place
+}
+
 /// Mixes a bank frame by frame. Everything that jumps is smoothed.
 struct Mixer {
     gains: [f32; 4],
@@ -361,7 +367,7 @@ fn start<T: SizedSample + FromSample<f32>>(device: &cpal::Device, config: cpal::
                 smooth += (volume - smooth) * 0.002;
                 sum += v[0] * v[0] + v[1] * v[1];
                 n += 2;
-                let g = fade * smooth * smooth;
+                let g = fade * gain(smooth);
                 for (c, out) in frame.iter_mut().enumerate() {
                     let x = if channels == 1 { (v[0] + v[1]) * 0.5 } else if c < 2 { v[c] } else { 0.0 };
                     *out = T::from_sample((x * g).clamp(-1.0, 1.0));

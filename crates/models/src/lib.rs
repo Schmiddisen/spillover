@@ -4,11 +4,21 @@ use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::mpsc::{RecvTimeoutError, sync_channel};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use spillover_engine::model::{WEIGHTS_URL, Weights};
+use spillover_engine::model::Weights;
 use spillover_engine::{Model, locate};
+
+/// Where weights come from: a name for people, and what comes before the file's name.
+type Source = (&'static str, String);
+
+/// The same files in several places, as Hugging Face is out of reach in some countries.
+fn sources() -> Vec<Source> {
+    let all = [("Hugging Face", "https://huggingface.co/facebook/stem-fission/resolve/main"), ("ModelScope", "https://modelscope.cn/models/facebook/stem-fission/resolve/master")];
+    all.map(|(name, url)| (name, url.into())).into()
+}
 
 pub fn own_folder() -> PathBuf {
     dirs::data_local_dir().unwrap_or_else(std::env::temp_dir).join("Spillover").join("models")
@@ -39,48 +49,72 @@ pub fn bytes(weights: &[Weights]) -> u64 {
     weights.iter().map(|w| w.bytes).sum()
 }
 
+/// What a download shares with whoever started it.
+#[derive(Default)]
+struct Shared {
+    have: AtomicU64,
+    stop: AtomicBool,
+    waits: Mutex<Option<String>>,
+    end: Mutex<Option<Result<(), String>>>,
+}
+
+impl Shared {
+    fn stopped(&self) -> bool {
+        self.stop.load(Relaxed)
+    }
+
+    fn wait(&self, words: Option<String>) {
+        *self.waits.lock().unwrap_or_else(|e| e.into_inner()) = words;
+    }
+}
+
 pub struct Download {
     pub model: Model,
     pub total: u64,
     /// Bytes an earlier try left on the disk.
     pub kept: u64,
-    have: Arc<AtomicU64>,
-    stop: Arc<AtomicBool>,
-    end: Arc<Mutex<Option<Result<(), String>>>>,
+    shared: Arc<Shared>,
 }
 
 impl Download {
     pub fn start(model: Model, wake: impl Fn() + Send + 'static) -> Self {
         let files = missing(model);
         let kept = files.iter().filter_map(|w| Some(part(&own_folder(), *w).metadata().ok()?.len().min(w.bytes))).sum();
-        let d = Self { model, total: bytes(&files), kept, have: Default::default(), stop: Default::default(), end: Default::default() };
-        let (have, stop, end) = (d.have.clone(), d.stop.clone(), d.end.clone());
+        let d = Self { model, total: bytes(&files), kept, shared: Default::default() };
+        let shared = d.shared.clone();
         std::thread::spawn(move || {
             let mut before = 0;
+            // The one that works stays in front for the next file.
+            let mut sources = sources();
             let result = files.iter().try_for_each(|w| {
-                fetch(&own_folder(), WEIGHTS_URL, *w, &stop, &mut |bytes| have.store(before + bytes, Relaxed))?;
+                fetch(&own_folder(), &mut sources, *w, &shared, before)?;
                 before += w.bytes;
                 Ok(())
             });
-            *end.lock().unwrap_or_else(|e| e.into_inner()) = Some(result);
+            *shared.end.lock().unwrap_or_else(|e| e.into_inner()) = Some(result);
             wake();
         });
         d
     }
 
     pub fn have(&self) -> u64 {
-        self.have.load(Relaxed)
+        self.shared.have.load(Relaxed)
+    }
+
+    /// What it waits for while nothing arrives.
+    pub fn waits(&self) -> Option<String> {
+        self.shared.waits.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// The outcome, once.
     pub fn ended(&self) -> Option<Result<(), String>> {
-        self.end.lock().unwrap_or_else(|e| e.into_inner()).take()
+        self.shared.end.lock().unwrap_or_else(|e| e.into_inner()).take()
     }
 }
 
 impl Drop for Download {
     fn drop(&mut self) {
-        self.stop.store(true, Relaxed);
+        self.shared.stop.store(true, Relaxed);
     }
 }
 
@@ -88,9 +122,9 @@ fn part(folder: &Path, w: Weights) -> PathBuf {
     folder.join(format!("{}.part", w.file))
 }
 
-/// Fetches one file, going on where an earlier try stopped. The file only gets its
-/// name once its contents are proven right.
-fn fetch(folder: &Path, from: &str, w: Weights, stop: &AtomicBool, tell: &mut dyn FnMut(u64)) -> Result<(), String> {
+/// Fetches one file, going on where an earlier try stopped, from another source if one
+/// fails. The file only gets its name once its contents are proven right.
+fn fetch(folder: &Path, sources: &mut [Source], w: Weights, shared: &Shared, before: u64) -> Result<(), String> {
     let disk = |e: std::io::Error| format!("The model cannot be saved: {e}");
     std::fs::create_dir_all(folder).map_err(disk)?;
     let part = part(folder, w);
@@ -100,32 +134,45 @@ fn fetch(folder: &Path, from: &str, w: Weights, stop: &AtomicBool, tell: &mut dy
         file.set_len(0).map_err(disk)?;
         have = 0;
     }
-    tell(have);
-    let mut tries = 0;
+    shared.have.store(before + have, Relaxed);
+    let mut failed: Vec<(&str, String)> = Vec::new();
     while have < w.bytes {
-        let before = have;
-        match transfer(&mut file, &format!("{from}/{}", w.file), &mut have, w.bytes, stop, tell) {
+        let (name, url) = &sources[0];
+        let name = *name;
+        shared.wait(Some(match failed.last() {
+            Some((other, _)) if *other != name => format!("{other} does not answer, trying {name}"),
+            Some(_) => format!("Trying {name} again"),
+            None => format!("Connecting to {name}"),
+        }));
+        let start = have;
+        match transfer(&mut file, &format!("{url}/{}", w.file), &mut have, w.bytes, shared, before) {
             Ok(()) => {}
             Err(Trouble::Stopped) => return Err("Stopped".into()),
             Err(Trouble::Disk(e)) => return Err(disk(e)),
+            // Connections drop during gigabytes; only move on when nothing arrives.
+            Err(Trouble::Net(_)) if have > start => failed.clear(),
             Err(Trouble::Net(e)) => {
-                // Connections drop during gigabytes; only give up when nothing moves.
-                tries = if have > before { 0 } else { tries + 1 };
-                if tries >= 4 {
-                    return Err(format!("The download failed: {e}"));
+                failed.push((name, e));
+                if failed.len() == 3 * sources.len() {
+                    let last: Vec<String> = failed[failed.len() - sources.len()..].iter().map(|(name, e)| format!("{name}: {}", e.trim_start_matches("io: "))).collect();
+                    return Err(format!("The download failed. {}", last.join(". ")));
                 }
-                for _ in 0..10 * tries {
-                    if stop.load(Relaxed) {
-                        return Err("Stopped".into());
+                sources.rotate_left(1);
+                if failed.len().is_multiple_of(sources.len()) {
+                    for _ in 0..20 {
+                        if shared.stopped() {
+                            return Err("Stopped".into());
+                        }
+                        std::thread::sleep(Duration::from_millis(100));
                     }
-                    std::thread::sleep(Duration::from_millis(100));
                 }
             }
         }
     }
+    shared.wait(None);
     file.sync_all().map_err(disk)?;
-    if digest(&mut file, stop).map_err(disk)?.as_deref() != Some(w.sha256) {
-        if stop.load(Relaxed) {
+    if digest(&mut file, &shared.stop).map_err(disk)?.as_deref() != Some(w.sha256) {
+        if shared.stopped() {
             return Err("Stopped".into());
         }
         let _ = std::fs::remove_file(&part);
@@ -156,32 +203,72 @@ pub fn agent(secure: bool, limits: impl FnOnce(Config) -> Config) -> ureq::Agent
     limits(ureq::Agent::config_builder().tls_config(tls).https_only(secure)).build().into()
 }
 
-fn transfer(file: &mut File, url: &str, have: &mut u64, size: u64, stop: &AtomicBool, tell: &mut dyn FnMut(u64)) -> Result<(), Trouble> {
-    let agent = agent(url.starts_with("https:"), |c| c.timeout_connect(Some(Duration::from_secs(20))).timeout_recv_response(Some(Duration::from_secs(30))));
-    let mut answer = agent
-        .get(url)
-        .header("User-Agent", NAME)
-        .header("Range", format!("bytes={have}-"))
-        .call()
-        .map_err(|e| Trouble::Net(e.to_string()))?;
-    if answer.status() != 206 && *have > 0 {
-        // The server sends the whole file again.
-        file.set_len(0).map_err(Trouble::Disk)?;
-        *have = 0;
-    }
-    let mut body = answer.body_mut().with_config().limit(size - *have + 1).reader();
-    let mut buffer = vec![0; 256 * 1024];
+/// No connection may be silent for longer.
+const PATIENCE: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 20 });
+
+fn transfer(file: &mut File, url: &str, have: &mut u64, size: u64, shared: &Shared, before: u64) -> Result<(), Trouble> {
+    let (send, arrive) = sync_channel(8);
+    // In a thread of its own, which can be left behind if the connection goes silent.
+    let (url, from) = (url.to_string(), *have);
+    std::thread::spawn(move || {
+        let _ = match request(&url, from, size, &mut |piece| send.send(Ok(piece)).is_ok()) {
+            Ok(()) => send.send(Ok(Piece::End)),
+            Err(e) => send.send(Err(e)),
+        };
+    });
+    let mut last = Instant::now();
     loop {
-        if stop.load(Relaxed) {
+        if shared.stopped() {
             return Err(Trouble::Stopped);
         }
-        let n = body.read(&mut buffer).map_err(|e| Trouble::Net(e.to_string()))?;
-        if n == 0 {
-            return if *have == size { Ok(()) } else { Err(Trouble::Net("the connection closed early".into())) };
+        match arrive.recv_timeout(Duration::from_millis(100)) {
+            Ok(Ok(Piece::Afresh)) => {
+                file.set_len(0).map_err(Trouble::Disk)?;
+                *have = 0;
+            }
+            Ok(Ok(Piece::Bytes(bytes))) => {
+                file.write_all(&bytes).map_err(Trouble::Disk)?;
+                *have += bytes.len() as u64;
+                shared.have.store(before + *have, Relaxed);
+                shared.wait(None);
+            }
+            Ok(Ok(Piece::End)) if *have == size => return Ok(()),
+            Ok(Ok(Piece::End)) | Err(RecvTimeoutError::Disconnected) => return Err(Trouble::Net("the connection closed early".into())),
+            Ok(Err(e)) => return Err(Trouble::Net(e)),
+            Err(RecvTimeoutError::Timeout) if last.elapsed() > PATIENCE => return Err(Trouble::Net("no answer".into())),
+            Err(RecvTimeoutError::Timeout) => continue,
         }
-        file.write_all(&buffer[..n]).map_err(Trouble::Disk)?;
-        *have += n as u64;
-        tell(*have);
+        last = Instant::now();
+    }
+}
+
+enum Piece {
+    /// The server sends the whole file again.
+    Afresh,
+    Bytes(Vec<u8>),
+    End,
+}
+
+/// Asks for a file from `from` on, and gives away what arrives while it is wanted.
+fn request(url: &str, from: u64, size: u64, give: &mut dyn FnMut(Piece) -> bool) -> Result<(), String> {
+    let agent = agent(url.starts_with("https:"), |c| c.timeout_connect(Some(Duration::from_secs(10))));
+    let mut answer = agent.get(url).header("User-Agent", NAME).header("Range", format!("bytes={from}-")).call().map_err(|e| e.to_string())?;
+    let from = if answer.status() == 206 { from } else { 0 };
+    // Some networks answer with a page of their own instead.
+    if answer.body().content_length().is_some_and(|n| n != size - from) {
+        return Err("it sent something else".into());
+    }
+    if from == 0 && !give(Piece::Afresh) {
+        return Ok(());
+    }
+    let mut body = answer.body_mut().with_config().limit(size - from + 1).reader();
+    loop {
+        let mut buffer = vec![0; 256 * 1024];
+        let n = body.read(&mut buffer).map_err(|e| e.to_string())?;
+        buffer.truncate(n);
+        if n == 0 || !give(Piece::Bytes(buffer)) {
+            return Ok(());
+        }
     }
 }
 
@@ -207,11 +294,20 @@ mod tests {
     use std::io::{BufRead, BufReader};
     use std::net::TcpListener;
 
-    /// Serves `body`, dropping the first connection halfway.
-    fn serve(body: &'static [u8]) -> String {
+    /// How a server misbehaves on its first connection, or always.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Mood {
+        Hangs,
+        HangsHalfway,
+        ClosesHalfway,
+        SendsAPage,
+    }
+
+    fn serve(name: &'static str, body: &'static [u8], mood: Mood) -> Source {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", l.local_addr().unwrap());
         std::thread::spawn(move || {
+            let mut open = Vec::new();
             for (i, s) in l.incoming().enumerate() {
                 let mut s = s.unwrap();
                 let from = BufReader::new(s.try_clone().unwrap())
@@ -221,25 +317,75 @@ mod tests {
                     .find_map(|l| l.to_lowercase().strip_prefix("range: bytes=")?.strip_suffix('-')?.parse::<usize>().ok())
                     .unwrap_or(0);
                 let rest = &body[from..];
-                let sent = if i == 0 { &rest[..rest.len() / 2] } else { rest };
+                let half = &rest[..rest.len() / 2];
+                let sent = match mood {
+                    Mood::Hangs => {
+                        open.push(s);
+                        continue;
+                    }
+                    Mood::SendsAPage => {
+                        let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\nblocked");
+                        continue;
+                    }
+                    Mood::HangsHalfway if i > 0 => {
+                        open.push(s);
+                        continue;
+                    }
+                    Mood::ClosesHalfway if i > 0 => rest,
+                    _ => half,
+                };
                 let _ = write!(s, "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", rest.len());
                 let _ = s.write_all(sent);
+                if mood == Mood::HangsHalfway {
+                    open.push(s);
+                }
             }
         });
-        url
+        (name, url)
+    }
+
+    const BODY: &[u8] = b"the weights of a very small network";
+
+    fn weights(file: &'static str) -> Weights {
+        let sha = ring::digest::digest(&ring::digest::SHA256, BODY).as_ref().iter().map(|b| format!("{b:02x}")).collect::<String>().leak();
+        Weights { file, bytes: BODY.len() as u64, sha256: sha }
+    }
+
+    fn folder(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("spillover-{name}-{}", std::process::id()))
     }
 
     #[test]
     fn downloads_resume_and_are_checked() {
-        let body: &[u8] = b"the weights of a very small network";
-        let sha = ring::digest::digest(&ring::digest::SHA256, body).as_ref().iter().map(|b| format!("{b:02x}")).collect::<String>().leak();
-        let folder = std::env::temp_dir().join(format!("spillover-models-{}", std::process::id()));
-        let right = Weights { file: "right.pt", bytes: body.len() as u64, sha256: sha };
-        fetch(&folder, &serve(body), right, &AtomicBool::new(false), &mut |_| {}).unwrap();
-        assert_eq!(std::fs::read(folder.join("right.pt")).unwrap(), body);
-        let wrong = Weights { file: "wrong.pt", sha256: "00", ..right };
-        assert!(fetch(&folder, &serve(body), wrong, &AtomicBool::new(false), &mut |_| {}).is_err());
+        let folder = folder("models");
+        let mut sources = [serve("one", BODY, Mood::ClosesHalfway)];
+        fetch(&folder, &mut sources, weights("right.pt"), &Shared::default(), 0).unwrap();
+        assert_eq!(std::fs::read(folder.join("right.pt")).unwrap(), BODY);
+        let wrong = Weights { sha256: "00", ..weights("wrong.pt") };
+        assert!(fetch(&folder, &mut sources, wrong, &Shared::default(), 0).is_err());
         assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1);
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn another_source_takes_over() {
+        for (i, mood) in [Mood::Hangs, Mood::HangsHalfway, Mood::SendsAPage].into_iter().enumerate() {
+            let folder = folder(&format!("sources-{i}"));
+            let mut sources = [serve("bad", BODY, mood), serve("good", BODY, Mood::ClosesHalfway)];
+            let shared = Shared::default();
+            fetch(&folder, &mut sources, weights("right.pt"), &shared, 100).unwrap();
+            assert_eq!(std::fs::read(folder.join("right.pt")).unwrap(), BODY);
+            assert_eq!((sources[0].0, shared.have.load(Relaxed)), ("good", 100 + BODY.len() as u64));
+            std::fs::remove_dir_all(&folder).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_download_without_any_source_says_so() {
+        let folder = folder("nowhere");
+        let closed = |name| (name, format!("http://{}", TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap()));
+        let e = fetch(&folder, &mut [closed("One"), closed("Two")], weights("right.pt"), &Shared::default(), 0).unwrap_err();
+        assert!(e.starts_with("The download failed. One: ") && e.contains(". Two: "), "{e}");
         std::fs::remove_dir_all(&folder).unwrap();
     }
 }

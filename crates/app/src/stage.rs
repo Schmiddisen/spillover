@@ -304,7 +304,7 @@ impl App {
             let model = self.settings.model();
             let other = if model == Model::Large { Model::Small } else { Model::Large };
             title(&format!("{} is not on this computer yet", model.title()));
-            words(format!("{} from Hugging Face, once.", crate::setup::gigabytes(models::bytes(&self.missing))));
+            words(self.unfetched.clone().unwrap_or_else(|| format!("{}, downloaded once.", crate::setup::gigabytes(models::bytes(&self.missing)))));
             let ready = self.lacks[Model::ALL.iter().position(|m| *m == other).unwrap_or(0)].is_empty();
             let left = Rect::from_min_size(buttons.min - vec2(60.0, 0.0), vec2(155.0, 32.0));
             if self.button_at(ui, if ready { left } else { buttons }, "Download", true) {
@@ -357,7 +357,7 @@ impl App {
             if r.tip(format!("Solo {} ({})\n{held}-click for nothing but {0}", name.to_lowercase(), i + 1)).clicked() {
                 solo = Some(ui.input(|i| i.modifiers.command));
             }
-            slider(ui, m, 80.0, &mut strip.level, 1.0, &format!("Level of {name}"), color).tip("Only for listening. Double-click for full.");
+            slider(ui, m, 80.0, &mut strip.level, 1.0, &format!("Level of {name}"), color).tip("For listening and for the saved mix. The stem files stay as they are. Double-click for full.");
             changed = strip != self.mixer[i];
             self.mixer[i] = strip;
         });
