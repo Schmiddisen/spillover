@@ -216,10 +216,10 @@ fn hurry() {
     }
 }
 
-/// What a fader at `place`, 0..1, multiplies sound with. Cubic, as that comes close to
-/// how loud things seem.
+/// What a fader at `place`, 0..1, multiplies sound with. Ten decibels less seem half as
+/// loud, so half way down is that.
 pub fn gain(place: f32) -> f32 {
-    place * place * place
+    place.powf(5.0 / 3.0)
 }
 
 /// Mixes a bank frame by frame. Everything that jumps is smoothed.

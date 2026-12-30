@@ -80,7 +80,6 @@ pub struct Lens {
     before: Vec<[f32; 4]>,
     /// What each network of the large model has claimed so far.
     claims: [Option<Vec<f32>>; 4],
-    energy: Vec<f32>,
     /// Columns still to scroll by.
     scroll: f32,
     /// How sure the network is, 0..=1.
@@ -100,7 +99,6 @@ impl Lens {
             shown: vec![Lamp::default(); KEPT * PITCHES],
             before: vec![[0.0; 4]; TIMES * PITCHES],
             claims: Default::default(),
-            energy: vec![0.0; TIMES * PITCHES],
             scroll: 0.0,
             sure: 0.0,
             again: vec![Lamp::default(); TIMES * PITCHES],
@@ -171,22 +169,23 @@ impl Lens {
             let glow = if db(loudest) < -30.0 { 0.0 } else { glow };
             self.now[TIMES * PITCHES + i] = Lamp { glow: glow.powf(1.4), shares: self.before[i] };
         }
-        self.energy.clone_from(&mix.energy);
     }
 
     /// The network's current opinion, `done` of the way through the chunk. At the end
     /// nothing stays undecided. Moments that two chunks cover come out as the average
-    /// of both, so an earlier opinion on them counts here as well.
-    pub fn think(&mut self, looks: &[Look], done: f32) {
+    /// of both, so an earlier opinion on them counts here as well. The chunk starts `early`
+    /// columns before the matrix does.
+    pub fn think(&mut self, looks: &[Look], done: f32, early: usize) {
+        let early = early.min(TIMES) * PITCHES;
         let last = done >= 1.0;
         let place = |s: Stem| Stem::ALL.iter().position(|a| *a == s).unwrap_or(3);
         let sum = |i: usize| looks.iter().map(|l| l.energy[i]).sum::<f32>().max(1e-12);
         let even = 1.0 / looks.len() as f32;
         let (mut sure, mut weight) = (0.0, 0.0);
-        for i in 0..TIMES * PITCHES {
+        for i in early..TIMES * PITCHES {
             let top = looks.iter().map(|l| l.energy[i]).fold(0.0, f32::max) / sum(i);
-            sure += (top - even) / (1.0 - even) * self.energy[i].sqrt();
-            weight += self.energy[i].sqrt();
+            sure += (top - even) / (1.0 - even) * sum(i).sqrt();
+            weight += sum(i).sqrt();
         }
         self.sure = if weight > 0.0 { sure / weight } else { 0.0 };
         for look in looks {
@@ -195,8 +194,8 @@ impl Lens {
             }
         }
         let rest = looks.iter().any(|l| l.stem.is_none());
-        for (i, lamp) in self.now[TIMES * PITCHES..].iter_mut().enumerate() {
-            let mut shares = self.claims.each_ref().map(|c| c.as_ref().map_or(0.0, |c| c[i]));
+        for (i, lamp) in self.now[TIMES * PITCHES..(2 * TIMES * PITCHES) - early].iter_mut().enumerate() {
+            let mut shares = self.claims.each_ref().map(|c| c.as_ref().map_or(0.0, |c| c[i + early]));
             let claimed: f32 = shares.iter().sum();
             if claimed > 1.0 {
                 shares.iter_mut().for_each(|s| *s /= claimed);
@@ -397,7 +396,7 @@ mod tests {
         let mut lens = Lens::new(&egui::Context::default());
         lens.hear(&even(None, 1.0));
         // One network that knows every stem.
-        lens.think(&[even(Some(Stem::Drums), 0.1), even(Some(Stem::Bass), 0.7), even(Some(Stem::Other), 0.1), even(Some(Stem::Vocals), 0.1)], 1.0);
+        lens.think(&[even(Some(Stem::Drums), 0.1), even(Some(Stem::Bass), 0.7), even(Some(Stem::Other), 0.1), even(Some(Stem::Vocals), 0.1)], 1.0, 0);
         assert!((lens.sure - 0.6).abs() < 1e-3);
         let mut film = Film::default();
         let sparks = lens.spill(0..100, 500, &mut film, 30);
@@ -416,16 +415,29 @@ mod tests {
         // One network per stem: the rest is only decided at the very end.
         lens.advance(100);
         lens.hear(&even(None, 1.0));
-        lens.think(&[even(Some(Stem::Vocals), 0.1), even(None, 0.9)], 0.5);
+        lens.think(&[even(Some(Stem::Vocals), 0.1), even(None, 0.9)], 0.5, 0);
         // The first half has been heard before, as bass, and that still counts.
         let heard = lens.now[TIMES * PITCHES].shares;
         assert!((heard[2] - 0.7 / 1.5).abs() < 1e-3 && (heard[0] - 0.15 / 1.5).abs() < 1e-3, "{heard:?}");
         let new = (TIMES + 150) * PITCHES;
         assert_eq!(lens.now[new].shares, [0.1, 0.0, 0.0, 0.0]);
-        lens.think(&[even(Some(Stem::Drums), 0.1), even(None, 0.9)], 0.5);
-        lens.think(&[even(Some(Stem::Bass), 0.1), even(None, 0.9)], 1.0);
+        lens.think(&[even(Some(Stem::Drums), 0.1), even(None, 0.9)], 0.5, 0);
+        lens.think(&[even(Some(Stem::Bass), 0.1), even(None, 0.9)], 1.0, 0);
         let rest = lens.spill(150..151, 50, &mut film, 0);
         assert!(!rest.is_empty() && rest.iter().all(|s| s.stem == 3));
+
+        // A chunk that starts before the song only knows the first moments on show.
+        lens.clear();
+        lens.hear(&even(None, 1.0));
+        lens.think(&[even(Some(Stem::Drums), 1.0)], 1.0, 150);
+        let known = |lens: &Lens| (0..TIMES).filter(|c| lens.now[(TIMES + c) * PITCHES].shares[1] == 1.0).count();
+        assert!(known(&lens) == 50 && lens.now[(TIMES + 49) * PITCHES].shares[1] == 1.0);
+        // The next one leaves the matrix where it is.
+        lens.advance(0);
+        lens.hear(&even(None, 1.0));
+        assert_eq!(known(&lens), 50);
+        lens.think(&[even(Some(Stem::Drums), 1.0)], 1.0, 100);
+        assert_eq!(known(&lens), 100);
     }
 
     #[test]

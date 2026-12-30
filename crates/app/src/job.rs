@@ -30,8 +30,8 @@ pub enum Note {
     Loading,
     /// The song is read; its stems will appear in the bank.
     Opened { bank: Arc<Bank>, peaks: Vec<f32>, device: String },
-    Chunk { index: usize, count: usize, start: i64, len: usize },
-    Heard { mix: Look },
+    Chunk { index: usize, count: usize, start: i64, len: usize, mix: Look },
+    Heard,
     Look { looks: Vec<Look>, step: usize, steps: usize },
     /// Peaks of the next stretch of all stems, and of what is known beyond it.
     Settled { start: usize, frames: usize, peaks: [Vec<f32>; 4], ahead: usize, draft: [Vec<f32>; 4] },
@@ -161,8 +161,8 @@ fn split(order: &Order, loaded: &mut Option<Loaded>, stop: &AtomicBool, tell: &d
     let mut filler = Filler::new(bank);
     let mut hear = |event| {
         tell(match event {
-            Event::Chunk { index, count, start, len } => Note::Chunk { index, count, start, len },
-            Event::Heard { mix } => Note::Heard { mix },
+            Event::Chunk { index, count, start, len, mix } => Note::Chunk { index, count, start, len, mix },
+            Event::Heard => Note::Heard,
             Event::Look { looks, step, steps, .. } => Note::Look { looks, step, steps },
             Event::Done { start, stems, ahead } => {
                 let (sure, draft) = (in_order(&stems), in_order(&ahead));

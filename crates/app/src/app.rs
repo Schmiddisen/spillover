@@ -97,6 +97,8 @@ pub struct Run {
     pub steps: usize,
     heard: bool,
     began: Option<Instant>,
+    /// Columns by which the chunk starts before the song.
+    early: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -481,6 +483,7 @@ impl App {
             steps: 0,
             heard: false,
             began: None,
+            early: 0,
         });
         self.lens.clear();
         if !watching {
@@ -510,25 +513,29 @@ impl App {
                     self.player.load(Some(bank));
                 }
             }
-            Note::Chunk { index, count, start, len } => {
+            Note::Chunk { index, count, start, len, mix } => {
                 let Some(r) = &mut self.run else { return };
+                // The first chunks may start before the song. The matrix does not: it waits at
+                // the beginning until they have caught up.
+                let early = (-start).max(0);
+                let (start, len) = (start + early, if early > 0 { TIMES * COLUMN as usize } else { len });
+                r.early = (early / COLUMN) as usize;
                 let moved = if index == 0 { TIMES as i64 } else { (start - r.start) / COLUMN };
                 (r.index, r.count, r.start, r.len) = (index, count, start, len);
                 (r.step, r.heard) = (0, false);
                 r.began.get_or_insert_with(Instant::now);
                 self.lens.advance(moved.max(0) as usize);
+                self.lens.hear(&mix);
             }
-            Note::Heard { mix } => {
+            Note::Heard => {
                 if let Some(r) = &mut self.run {
                     r.heard = true;
                 }
-                self.lens.hear(&mix);
             }
             Note::Look { looks, step, steps } => {
-                if let Some(r) = &mut self.run {
-                    (r.step, r.steps) = (step, steps);
-                }
-                self.lens.think(&looks, step as f32 / steps as f32);
+                let Some(r) = &mut self.run else { return };
+                (r.step, r.steps) = (step, steps);
+                self.lens.think(&looks, step as f32 / steps as f32, r.early);
             }
             Note::Settled { start, frames, peaks, ahead, draft } => {
                 let still = self.motion.reduced;

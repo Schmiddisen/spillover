@@ -57,10 +57,12 @@ impl Look {
 
 #[derive(Debug, Clone)]
 pub enum Event {
-    /// Work on a chunk begins. Places are in samples at 44.1 kHz.
-    Chunk { index: usize, count: usize, start: i64, len: usize },
-    /// The encoder has listened to the chunk, which has this much energy where.
-    Heard { mix: Look },
+    /// Work on a chunk begins. Places are in samples at 44.1 kHz. The first chunks may start
+    /// before the song. `mix` is the energy of the song itself in the [`CHUNK`] from `start`
+    /// on, or from the beginning of the song if that comes later.
+    Chunk { index: usize, count: usize, start: i64, len: usize, mix: Look },
+    /// The encoder has listened to the chunk.
+    Heard,
     /// The network has an opinion on who plays what, after `layer` of `layers`
     /// in one pass, which is `step` of the `steps` of this chunk.
     Look { looks: Vec<Look>, layer: usize, layers: usize, step: usize, steps: usize },
@@ -201,7 +203,11 @@ impl Splitter {
         for (index, &start) in starts.iter().enumerate() {
             let end = (start + CHUNK).min(whole);
             let len = end - start;
-            tell(Event::Chunk { index, count: starts.len(), start: start as i64 - padding as i64, len });
+            // Told before anything slow, such as opening the device anew.
+            let seen = start.saturating_sub(padding);
+            let own: Spectra = mix.iter().map(|c| dsp::stft(&(seen..seen + CHUNK).map(|i| c.get(i).copied().unwrap_or(0.0)).collect::<Vec<f32>>())).collect();
+            let own = look(&own, dsp::frames(CHUNK), 1, &[]).remove(0);
+            tell(Event::Chunk { index, count: starts.len(), start: start as i64 - padding as i64, len, mix: own });
             // What a last, short chunk lacks is mirrored if it is long enough.
             let chunk = mix.each_ref().map(|c| {
                 let at = |i: usize| c[dsp::mirror((start + i) as isize - padding as isize, samples)];
@@ -248,11 +254,11 @@ impl Splitter {
             for t in total.iter_mut().flatten() {
                 t[settled..next].iter_mut().zip(&weight[settled..next]).for_each(|(t, w)| *t /= w);
             }
-            // The first chunks start before the song, and may have only a draft to show.
+            // The first chunks start before the song, and may settle nothing.
             let from = settled.max(padding);
             let part = from..next.min(padding + samples).max(from);
             let ahead = part.end..end.min(padding + samples).max(part.end);
-            if !part.is_empty() || !ahead.is_empty() {
+            if !part.is_empty() {
                 let cut = |part: Range<usize>, draft: bool| {
                     let weigh = |i: usize, t: f32| if draft { t / weight[i].max(1e-3) } else { t };
                     let mut stems: Stems = names.iter().zip(&total).map(|(s, t)| (*s, t.each_ref().map(|c| part.clone().map(|i| weigh(i, c[i])).collect()))).collect();
@@ -469,8 +475,7 @@ where
 
     fn chunk(&mut self, mix: &[Vec<f32>; 2], samples: usize, passes: usize, looks: bool, tell: &mut dyn FnMut(Event), stop: &dyn Fn() -> bool) -> Option<Vec<[Vec<f32>; 2]>> {
         let (features, heard) = self.listen(mix, samples, stop)?;
-        let own: Spectra = mix.iter().map(|c| dsp::stft(c)).collect();
-        tell(Event::Heard { mix: look(&own, dsp::frames(CHUNK), 1, &[]).remove(0) });
+        tell(Event::Heard);
         let frames = dsp::frames(CHUNK);
         let mut all = Vec::new();
         let shape = self.separators[0].1.shape;
