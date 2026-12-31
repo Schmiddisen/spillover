@@ -35,6 +35,29 @@ const SLICE: u64 = 192 << 20;
 /// Windows resets a GPU that is busy for two.
 const TURN: f64 = 0.1;
 
+/// Channels left free after every row that only matrices read, and after queries, keys and
+/// values, whose heads should start where cache lines do.
+const ROOM: usize = 32;
+const SEQUENCE_ROOM: usize = 64;
+
+/// Where rows of a product go. `at` is the first place, and rows are cells of a grid:
+/// `step` channels lie between neighbours in a frame of `stride` cells, `leap` between
+/// frames.
+#[derive(Clone, Copy)]
+struct Into {
+    at: usize,
+    stride: usize,
+    step: usize,
+    leap: usize,
+}
+
+impl Into {
+    /// Rows `step` channels apart.
+    fn rows(at: usize, step: usize) -> Self {
+        Self { at, stride: 1, step: 0, leap: step }
+    }
+}
+
 type Shelf = Rc<RefCell<Vec<wgpu::Buffer>>>;
 
 /// Memory for activations. It goes back on the shelf when dropped.
@@ -272,7 +295,7 @@ impl Gpu {
                 if trial.1.is_none() {
                     let one = Instant::now();
                     for _ in 0..REPEATS {
-                        self.linear(&l, &x, 0, &y, 0, 256, false, false);
+                        self.linear(&l, &x, 0, &y, Into::rows(0, 4096), 256, 1024, false, false);
                     }
                     self.finish();
                     time[0] = time[0].min(one.elapsed().as_secs_f64());
@@ -314,10 +337,10 @@ impl Gpu {
         let numbers = |count: usize, step: usize| -> Vec<f32> { (0..count).map(|i| ((i * step) % 251) as f32 / 125.0 - 1.0).collect() };
         // Sums stay as small as they are in the networks.
         let small: Vec<f32> = numbers(3 * N * N, 37).iter().map(|v| v / 8.0).collect();
-        let l = Linear { w: self.weights(small.into()), b: Some(self.weights(numbers(3 * N, 11).into())), n_in: N, n_out: 3 * N };
+        let l = Linear { w: self.matrix(small.into(), N), b: Some(self.weights(numbers(3 * N, 11).into())), n_in: N, n_out: 3 * N };
         let x = self.upload(&numbers(M * N, 71));
         let y = self.tensor(M * 3 * N);
-        self.linear(&l, &x, 0, &y, 0, M, false, false);
+        self.linear(&l, &x, 0, &y, Into::rows(0, 3 * N), M, N, false, false);
         let mut out = self.read(&y, M * 3 * N);
         // Queries, keys and values lie side by side, one head of 32 each, twice.
         let z = self.tensor(M * N);
@@ -332,17 +355,18 @@ impl Gpu {
     /// about this many seconds.
     pub fn speed(&self, seconds: f64) -> f64 {
         const N: usize = 1024;
-        let l = Linear { w: self.weights(vec![0.0; N * N].into()), b: None, n_in: N, n_out: N };
+        let l = Linear { w: self.matrix(vec![0.0; N * N].into(), N), b: None, n_in: N, n_out: N };
         let most = 4096;
-        let (x, y) = (self.tensor(most * N), self.tensor(most * N));
+        let wide = self.pitch(N);
+        let (x, y) = (self.tensor(most * wide), self.tensor(most * wide));
         let mut rows = 64;
         // The first one has to be translated.
-        self.linear(&l, &x, 0, &y, 0, rows, false, false);
+        self.linear(&l, &x, 0, &y, Into::rows(0, wide), rows, wide, false, false);
         self.finish();
         let started = Instant::now();
         loop {
             let one = Instant::now();
-            self.linear(&l, &x, 0, &y, 0, rows, false, false);
+            self.linear(&l, &x, 0, &y, Into::rows(0, wide), rows, wide, false, false);
             self.finish();
             let took = one.elapsed().as_secs_f64();
             if started.elapsed().as_secs_f64() > seconds {
@@ -483,18 +507,27 @@ impl Gpu {
         self.run(kernel, flags, &[], buffers, params, (groups.min(32768), groups.div_ceil(32768), 1));
     }
 
-    /// `rows` rows from place `from` of `x` through a matrix, to place `to` of `y`.
+    /// Channels from one row to the next in tensors that only matrices read. Rows whose
+    /// distance is a multiple of a large power of two all lie in the same few channels of
+    /// the memory, which then has to serve one after the other. Only the wide kernels allow it.
+    fn pitch(&self, n: usize) -> usize {
+        if self.able.wide { n + ROOM } else { n }
+    }
+
+    /// `rows` rows from place `from` of `x` through a matrix, into `y`. Rows of `x` are
+    /// `step` channels apart.
     #[allow(clippy::too_many_arguments)]
-    fn linear(&self, l: &Linear<wgpu::Buffer>, x: &Tensor, from: usize, y: &Tensor, to: usize, rows: usize, add: bool, gelu: bool) {
+    fn linear(&self, l: &Linear<wgpu::Buffer>, x: &Tensor, from: usize, y: &Tensor, to: Into, rows: usize, step: usize, add: bool, gelu: bool) {
         let most = ((self.turn.get() / (l.n_in * l.n_out) as f64) as usize / 64 * 64).max(64);
         for first in (0..rows).step_by(most) {
-            let params = [most.min(rows - first), from + first * l.n_in, to + first * l.n_out, l.n_in, l.n_out, 1, 0].map(|v| v as u32);
-            self.multiply(l, x, y, params, add, gelu, &["FLAT"]);
+            self.multiply(l, x, y, [most.min(rows - first), from + first * step, 1, 0, step, first], to, add, gelu, &["FLAT"]);
         }
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn multiply(&self, l: &Linear<wgpu::Buffer>, x: &Tensor, y: &Tensor, params: [u32; 7], add: bool, gelu: bool, extra: &[&str]) {
+    fn multiply(&self, l: &Linear<wgpu::Buffer>, x: &Tensor, y: &Tensor, [count, x_at, stride, x_stride, x_step, first]: [usize; 6], to: Into, add: bool, gelu: bool, extra: &[&str]) {
+        // Only the wide kernel knows rows with room in between.
+        let packed = [count, x_at, to.at + first * to.leap, l.n_in, l.n_out, stride, x_stride].map(|v| v as u32);
         let mut flags = extra.to_vec();
         let mut buffers = vec![(0, &x.buffer), (1, &l.w), (2, &y.buffer)];
         if let Some(b) = &l.b {
@@ -511,10 +544,10 @@ impl Gpu {
         if let Some(best) = self.able.product {
             let fits = |p: &Product| (l.n_out as u32).is_multiple_of(p.cols * p.across);
             let Product { rows, cols, down, across, step } = Some(best).filter(fits).unwrap_or(Product::NARROW);
-            let deep = params[0].div_ceil(rows * down);
+            let deep = (count as u32).div_ceil(rows * down);
             let numbers = [("ROWS", rows), ("COLS", cols), ("DOWN", down), ("ACROSS", across), ("STEP", step), ("TAPS", taps)];
-            self.pace(params[0] as f64 * (l.n_in * l.n_out) as f64);
-            self.run("matmul_lean", &flags, &numbers, &buffers, &params, ((l.n_out as u32).div_ceil(cols * across), deep.min(32768), deep.div_ceil(32768)));
+            self.pace(count as f64 * (l.n_in * l.n_out) as f64);
+            self.run("matmul_lean", &flags, &numbers, &buffers, &packed, ((l.n_out as u32).div_ceil(cols * across), deep.min(32768), deep.div_ceil(32768)));
             return;
         }
         let (rows, cols) = if self.able.tile.is_some() {
@@ -523,14 +556,29 @@ impl Gpu {
         } else {
             (64, 64)
         };
-        let down = params[0].div_ceil(rows as u32);
-        self.pace(params[0] as f64 * (l.n_in * l.n_out) as f64);
-        let kernel = if self.able.tile.is_some() { "matmul" } else { "matmul_plain" };
-        self.run(kernel, &flags, &[("ROWS", rows as u32), ("COLS", cols as u32), ("TAPS", taps)], &buffers, &params, (l.n_out.div_ceil(cols) as u32, down.min(32768), down.div_ceil(32768)));
+        let down = (count as u32).div_ceil(rows as u32);
+        self.pace(count as f64 * (l.n_in * l.n_out) as f64);
+        let numbers = [("ROWS", rows as u32), ("COLS", cols as u32), ("TAPS", taps)];
+        let groups = (l.n_out.div_ceil(cols) as u32, down.min(32768), down.div_ceil(32768));
+        if self.able.wide {
+            let params = [count, x_at, to.at, l.n_in, l.n_out, stride, x_stride, x_step, first, to.stride, to.step, to.leap].map(|v| v as u32);
+            self.run("matmul_wide", &flags, &numbers, &buffers, &params, groups);
+        } else {
+            self.run(if self.able.tile.is_some() { "matmul" } else { "matmul_plain" }, &flags, &numbers, &buffers, &packed, groups);
+        }
     }
 
-    /// Normalises `rows` rows from place `from` of `x` to the start of `y`.
-    fn normal(&self, norm: &Norm<wgpu::Buffer>, x: Option<(&Tensor, usize)>, y: &Tensor, rows: usize) {
+    /// Where queries, keys and values of a grid go, and the numbers that takes. The wide kernels
+    /// find sequences along time side by side.
+    fn lie(&self, heads: usize, head: usize, axis: Axis, stride: usize, frames: usize) -> (Into, usize) {
+        let width = 3 * heads * head + if self.able.wide { SEQUENCE_ROOM } else { 0 };
+        let (step, leap) = if self.able.wide && axis == Axis::Time { (frames * width, width) } else { (width, stride * width) };
+        (Into { at: 0, stride, step, leap }, stride * frames * width)
+    }
+
+    /// Normalises `rows` rows from place `from` of `x` to the start of `y`, where they are
+    /// `step` channels apart.
+    fn normal(&self, norm: &Norm<wgpu::Buffer>, x: Option<(&Tensor, usize)>, y: &Tensor, step: usize, rows: usize) {
         let mut flags = Vec::new();
         let mut buffers = vec![(0, &y.buffer), (1, &norm.scale)];
         if let Some(shift) = &norm.shift {
@@ -543,13 +591,14 @@ impl Gpu {
         }
         let from = x.map_or(0, |x| x.1);
         let groups = (rows as u32).div_ceil(8);
-        self.run("norm", &flags, &[], &buffers, &[rows as u32, norm.dim as u32, from as u32, 0, norm.eps.to_bits()], (groups.min(32768), groups.div_ceil(32768), 1));
+        self.run("norm", &flags, &[], &buffers, &[rows as u32, norm.dim as u32, from as u32, step as u32, norm.eps.to_bits()], (groups.min(32768), groups.div_ceil(32768), 1));
     }
 
-    fn gate(&self, kind: &str, x: &Tensor, rows: usize, width: usize) -> Tensor {
+    /// `steps` are the channels from one row to the next in `x` and in what comes out.
+    fn gate(&self, kind: &str, x: &Tensor, rows: usize, width: usize, steps: (usize, usize)) -> Tensor {
         let count = rows * width / 2;
-        let y = self.tensor(count);
-        self.each("halve", &[kind], &[(0, &y.buffer), (1, &x.buffer)], &[count as u32 / 4, width as u32 / 2], count / 4);
+        let y = self.tensor(rows * steps.1);
+        self.each("halve", &[kind], &[(0, &y.buffer), (1, &x.buffer)], &[count / 4, width / 2, steps.0, steps.1].map(|v| v as u32), count / 4);
         y
     }
 
@@ -561,20 +610,22 @@ impl Gpu {
     #[allow(clippy::too_many_arguments)]
     fn feed(&self, norm: &Norm<wgpu::Buffer>, up: &Linear<wgpu::Buffer>, kind: Activation, down: &Linear<wgpu::Buffer>, x: &Tensor, rows: usize) {
         let dim = norm.dim;
-        let most = (SLICE / (up.n_out as u64 * NUMBER)) as usize / 32 * 32;
+        let (near, wide) = (self.pitch(dim), self.pitch(up.n_out));
+        let most = (SLICE / (wide as u64 * NUMBER)) as usize / 32 * 32;
         for first in (0..rows).step_by(most) {
             let rows = most.min(rows - first);
-            let a = self.tensor(rows * dim);
-            self.normal(norm, Some((x, first * dim)), &a, rows);
-            let b = self.tensor(rows * up.n_out);
-            self.linear(up, &a, 0, &b, 0, rows, false, kind == Activation::Gelu);
+            let a = self.tensor(rows * near);
+            self.normal(norm, Some((x, first * dim)), &a, near, rows);
+            let b = self.tensor(rows * wide);
+            self.linear(up, &a, 0, &b, Into::rows(0, wide), rows, near, false, kind == Activation::Gelu);
             drop(a);
+            let half = self.pitch(down.n_in);
             let b = match kind {
                 Activation::Gelu => b,
-                Activation::GateValue => self.gate("GATEVALUE", &b, rows, up.n_out),
-                Activation::ValueGate => self.gate("VALUEGATE", &b, rows, up.n_out),
+                Activation::GateValue => self.gate("GATEVALUE", &b, rows, up.n_out, (wide, half)),
+                Activation::ValueGate => self.gate("VALUEGATE", &b, rows, up.n_out, (wide, half)),
             };
-            self.linear(down, &b, 0, x, first * dim, rows, true, false);
+            self.linear(down, &b, 0, x, Into::rows(first * dim, dim), rows, half, true, false);
         }
     }
 
@@ -623,6 +674,12 @@ impl Gpu {
             if let Some(Look { span, teams, hold }) = self.able.look {
                 let groups = (queries.div_ceil(16 * teams), a.heads as u32, batches as u32);
                 self.run("attention_lean", &flags, &[("HEAD", a.head as u32), ("SPAN", span), ("TEAMS", teams), ("HOLD", hold as u32)], &buffers, &params, groups);
+                continue;
+            }
+            if self.able.wide {
+                let team = 64.max(a.head as u32);
+                let numbers = [("HEAD", a.head as u32), ("SPAN", span), ("TEAM", team), ("BESIDE", if a.head >= 64 { a.head as u32 / 8 } else { a.head as u32 / 4 })];
+                self.run("attention_wide", &flags, &numbers, &buffers, &params, (queries.div_ceil(64), a.heads as u32, batches as u32));
                 continue;
             }
             let groups = (queries.div_ceil(16), a.heads as u32, batches as u32);
@@ -720,44 +777,64 @@ impl Backend for Gpu {
         self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: &bytes, usage: wgpu::BufferUsages::STORAGE })
     }
 
+    fn matrix(&self, values: Floats, n_in: usize) -> wgpu::Buffer {
+        if !self.able.wide {
+            return self.weights(values);
+        }
+        // Eight rows at a time, in blocks of four by four that are turned: what one invocation
+        // reads next to each other lies next to each other, and four sums grow with every
+        // vector it reads.
+        let mut panels = vec![0f32; values.len()];
+        panels.par_chunks_mut(8 * n_in).zip(values.par_chunks(8 * n_in)).for_each(|(to, from)| {
+            for (i, v) in to.iter_mut().enumerate() {
+                let (out, channel) = (i / 16 % 2 * 4 + i % 4, i / 32 * 4 + i / 4 % 4);
+                *v = from[out * n_in + channel];
+            }
+        });
+        self.weights(panels.into())
+    }
+
     fn embed(&self, patches: &[f32], linear: &Linear<wgpu::Buffer>, norm: &Norm<wgpu::Buffer>) -> Tensor {
         let rows = patches.len() / linear.n_in;
         let x = self.upload(patches);
         let y = self.tensor(pad(rows) * linear.n_out);
-        self.linear(linear, &x, 0, &y, 0, rows, false, false);
-        self.normal(norm, None, &y, rows);
+        self.linear(linear, &x, 0, &y, Into::rows(0, linear.n_out), rows, linear.n_in, false, false);
+        self.normal(norm, None, &y, linear.n_out, rows);
         y
     }
 
     fn norm(&self, x: &mut Tensor, norm: &Norm<wgpu::Buffer>) {
-        self.normal(norm, None, x, x.count / norm.dim);
+        self.normal(norm, None, x, norm.dim, x.count / norm.dim);
     }
 
     fn block(&self, x: &mut Tensor, grid: Grid, axis: Axis, b: &Block<wgpu::Buffer>, rotary: &Rotary<wgpu::Buffer>) {
         let (dim, heads, head) = (b.dim, b.heads, b.head);
         // A lone sequence is packed.
         let stride = if grid.bands == 1 { 1 } else { grid.stride() };
-        let rows = pad(grid.frames) * stride;
-        let width = 3 * heads * head;
-        let a = self.tensor(rows * dim);
-        self.normal(&b.norm_attention, Some((x, 0)), &a, rows);
-        let qkv = self.tensor(rows * width);
-        self.linear(&b.qkv, &a, 0, &qkv, 0, rows, false, false);
+        // Frames that only fill the tensor up are not computed.
+        let rows = if self.able.wide { grid.frames } else { pad(grid.frames) } * stride;
+        let (near, wide) = (self.pitch(dim), self.pitch(heads * head));
+        let a = self.tensor(rows * near);
+        self.normal(&b.norm_attention, Some((x, 0)), &a, near, rows);
+        // Steps from one sequence to the next, and along a sequence, in rows.
+        let (n, batches, next, along) = if axis == Axis::Time { (grid.frames, grid.bands, 1, stride) } else { (grid.bands, grid.frames, stride, 1) };
+        let (lie, size) = self.lie(heads, head, axis, stride, pad(grid.frames));
+        let qkv = self.tensor(size);
+        self.linear(&b.qkv, &a, 0, &qkv, lie, rows, near, false, false);
         let gates = b.gate.as_ref().map(|g| {
             let gates = self.tensor(rows * g.n_out);
-            self.linear(g, &a, 0, &gates, 0, rows, false, false);
+            self.linear(g, &a, 0, &gates, Into::rows(0, g.n_out), rows, near, false, false);
             gates
         });
         drop(a);
         let real = if axis == Axis::Time { grid.frames * stride } else { rows };
         let real = if axis == Axis::Band { grid.frames * stride } else { real };
-        let params = [real, stride, width, heads, head, (axis == Axis::Band) as usize].map(|v| v as u32);
+        let params = [real, stride, lie.step, lie.leap, heads, head, (axis == Axis::Band) as usize].map(|v| v as u32);
         self.each("rotary", &[], &[(0, &qkv.buffer), (1, &rotary.table)], &params, real * 2 * heads * head / 4);
-        let y = self.tensor(rows * heads * head);
-        // Steps from one sequence to the next, and along a sequence, in rows.
-        let (n, batches, next, along) = if axis == Axis::Time { (grid.frames, grid.bands, 1, stride) } else { (grid.bands, grid.frames, stride, 1) };
-        let part = |i: usize| [i * heads * head, next * width, head, along * width];
-        let wide = b.gate.as_ref().map_or(0, |g| g.n_out);
+        let y = self.tensor(rows * wide);
+        let (per_batch, per_row) = if axis == Axis::Time { (lie.step, lie.leap) } else { (lie.leap, lie.step) };
+        let part = |i: usize| [i * heads * head, per_batch, head, per_row];
+        let gated = b.gate.as_ref().map_or(0, |g| g.n_out);
         self.attention(
             Attention {
                 queries: n,
@@ -769,8 +846,8 @@ impl Backend for Gpu {
                 q: part(0),
                 k: part(1),
                 v: part(2),
-                o: [0, next * heads * head, head, along * heads * head],
-                g: [0, next * wide, 1, along * wide],
+                o: [0, next * wide, head, along * wide],
+                g: [0, next * gated, 1, along * gated],
                 bias: (0, 0),
             },
             &qkv.buffer,
@@ -781,24 +858,25 @@ impl Backend for Gpu {
             b.value_gain.as_ref(),
         );
         drop((qkv, gates));
-        self.linear(&b.out, &y, 0, x, 0, rows, true, false);
+        self.linear(&b.out, &y, 0, x, Into::rows(0, dim), rows, wide, true, false);
         drop(y);
         if let Some(c) = &b.conv {
-            let a = self.tensor(rows * dim);
-            self.normal(&c.norm_in, Some((x, 0)), &a, rows);
-            let two = self.tensor(rows * 2 * dim);
-            self.linear(&c.proj_in, &a, 0, &two, 0, rows, false, false);
+            let wide = self.pitch(2 * dim);
+            let a = self.tensor(rows * near);
+            self.normal(&c.norm_in, Some((x, 0)), &a, near, rows);
+            let two = self.tensor(rows * wide);
+            self.linear(&c.proj_in, &a, 0, &two, Into::rows(0, wide), rows, near, false, false);
             drop(a);
-            let a = self.gate("GLU", &two, rows, 2 * dim);
+            let a = self.gate("GLU", &two, rows, 2 * dim, (wide, dim));
             drop(two);
             let a = self.slide(&c.conv, &a, grid, stride, 1);
-            self.normal(&c.norm_out, None, &a, rows);
+            self.normal(&c.norm_out, None, &a, dim, rows);
             self.silu(&a, rows * dim);
-            self.linear(&c.proj_out, &a, 0, x, 0, rows, true, false);
+            self.linear(&c.proj_out, &a, 0, x, Into::rows(0, dim), rows, dim, true, false);
         }
         self.feed(&b.norm_feed, &b.feed_in, b.activation, &b.feed_out, x, rows);
         if let Some(norm) = &b.norm {
-            self.normal(norm, None, x, rows);
+            self.normal(norm, None, x, dim, rows);
         }
         self.submit();
     }
@@ -825,9 +903,9 @@ impl Backend for Gpu {
         let mixed = self.tensor(pad(frames) * FEATURES);
         self.each("blend", &[], &[(0, &mixed.buffer), (1, &features.buffer), (2, &a.weight), (3, &a.bias)], &[frames, stride, a.layers].map(|v| v as u32), frames * FEATURES / 4);
         let x = self.tensor(pad(frames) * dim);
-        self.linear(&a.proj_in, &mixed, 0, &x, 0, frames, false, true);
+        self.linear(&a.proj_in, &mixed, 0, &x, Into::rows(0, dim), frames, FEATURES, false, true);
         let y = self.tensor(pad(frames) * dim);
-        self.linear(&a.proj_out, &x, 0, &y, 0, frames, false, false);
+        self.linear(&a.proj_out, &x, 0, &y, Into::rows(0, dim), frames, dim, false, false);
         self.slide(&a.conv, &y, Grid { frames, bands: 1 }, 1, 1)
     }
 
@@ -844,26 +922,26 @@ impl Backend for Gpu {
         let params = [grid.frames, grid.bands, stride, wide, dim].map(|v| v as u32);
         self.each("border", &[], &[(0, &near.buffer), (1, &x.buffer)], &params, count / 4);
         let y = self.tensor(grid.rows() * conv.n_out);
-        let params = [grid.frames * stride, 0, 0, conv.n_in, conv.n_out, stride, wide].map(|v| v as u32);
-        self.multiply(conv, &near, &y, params, false, false, &["CONV"]);
+        self.multiply(conv, &near, &y, [grid.frames * stride, 0, stride, wide, dim, 0], Into::rows(0, conv.n_out), false, false, &["CONV"]);
         y
     }
 
     fn spectral(&self, x: Tensor, grid: Grid, a: &Spectral<wgpu::Buffer>) -> Tensor {
         let (dim, stride, width) = (a.dim, grid.stride(), a.heads * a.wide);
+        let (near, both, back) = (self.pitch(dim), self.pitch(2 * width), self.pitch(width));
         let out = Grid { frames: grid.frames, bands: a.queries };
         let y = self.tensor(out.rows() * dim);
         // Some frames at a time, as keys and values are large.
-        let most = ((SLICE / (stride as u64 * 2 * width as u64 * NUMBER)) as usize / 2 * 2).max(2);
+        let most = ((SLICE / (stride as u64 * both as u64 * NUMBER)) as usize / 2 * 2).max(2);
         for first in (0..grid.frames).step_by(most) {
             let frames = most.min(grid.frames - first);
             let rows = frames * stride;
-            let n = self.tensor(rows * dim);
-            self.normal(&a.norm, Some((&x, first * stride * dim)), &n, rows);
-            let kv = self.tensor(rows * 2 * width);
-            self.linear(&a.key_value, &n, 0, &kv, 0, rows, false, false);
+            let n = self.tensor(rows * near);
+            self.normal(&a.norm, Some((&x, first * stride * dim)), &n, near, rows);
+            let kv = self.tensor(rows * both);
+            self.linear(&a.key_value, &n, 0, &kv, Into::rows(0, both), rows, near, false, false);
             drop(n);
-            let found = self.tensor(frames * out.stride() * width);
+            let found = self.tensor(frames * out.stride() * back);
             self.attention(
                 Attention {
                     queries: a.queries,
@@ -873,9 +951,9 @@ impl Backend for Gpu {
                     head: a.wide,
                     true_head: a.head,
                     q: [0, 0, pad(a.queries) * a.wide, a.wide],
-                    k: [0, stride * 2 * width, 2 * a.wide, 2 * width],
-                    v: [a.wide, stride * 2 * width, 2 * a.wide, 2 * width],
-                    o: [0, out.stride() * width, a.wide, width],
+                    k: [0, stride * both, 2 * a.wide, both],
+                    v: [a.wide, stride * both, 2 * a.wide, both],
+                    o: [0, out.stride() * back, a.wide, back],
                     g: [0; 4],
                     bias: (pad(a.queries), pad(a.keys)),
                 },
@@ -887,7 +965,7 @@ impl Backend for Gpu {
                 None,
             );
             drop(kv);
-            self.linear(&a.out, &found, 0, &y, first * out.stride() * dim, frames * out.stride(), false, false);
+            self.linear(&a.out, &found, 0, &y, Into::rows(first * out.stride() * dim, dim), frames * out.stride(), back, false, false);
         }
         drop(x);
         self.feed(&a.norm_feed, &a.feed_in, Activation::ValueGate, &a.feed_out, &y, grid.frames * out.stride());
@@ -942,8 +1020,8 @@ impl Backend for Gpu {
         let mixed = self.slide(&down.conv, x, grid, grid.stride(), 2);
         let y = self.tensor(short.rows() * down.conv.dim);
         let rows = short.frames * grid.stride();
-        self.linear(&down.proj, &mixed, 0, &y, 0, rows, false, false);
-        self.normal(&down.norm, None, &y, rows);
+        self.linear(&down.proj, &mixed, 0, &y, Into::rows(0, down.conv.dim), rows, down.conv.dim, false, false);
+        self.normal(&down.norm, None, &y, down.conv.dim, rows);
         self.silu(&y, rows * down.conv.dim);
         y
     }
@@ -952,7 +1030,7 @@ impl Backend for Gpu {
         let row = grid.stride() * proj.n_out;
         let y = self.tensor(grid.rows() * proj.n_out);
         self.each("stretch", &[], &[(0, &y.buffer), (1, &x.buffer)], &[grid.frames, row, grid.frames.div_ceil(2) - 1].map(|v| v as u32), grid.frames * row / 4);
-        self.linear(proj, skip, 0, &y, 0, grid.frames * grid.stride(), true, false);
+        self.linear(proj, skip, 0, &y, Into::rows(0, proj.n_out), grid.frames * grid.stride(), proj.n_in, true, false);
         y
     }
 
