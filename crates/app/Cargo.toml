@@ -27,6 +27,8 @@ raw-window-handle = "0.6"
 libc = "0.2"
 wayland-backend = { version = "0.3", features = ["client_system"] }
 wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
+winit = { version = "0.30", default-features = false }
 x11rb = "0.13"
 
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]

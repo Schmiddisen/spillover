@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Align2, CursorIcon, Key, Modifiers, Rect, Sense, Stroke, StrokeKind, Ui, WidgetInfo, Role, pos2, vec2};
 use spillover_engine::model::Weights;
-use spillover_engine::{Device, Machine, Model, Quality, Stem, is_supported};
+use spillover_engine::{Machine, Model, Quality, Stem, is_supported};
 use spillover_models::{self as models, Download};
 
 use crate::bank::{Bank, PEAK};
@@ -19,12 +19,12 @@ use crate::litter::Litter;
 use crate::motion::{Feel, Motion, QUICK};
 use crate::export::{self, Format, Mix};
 use crate::player::{Player, gain};
-use crate::settings::{self, Settings};
+use crate::settings::{self, Place, Settings};
 use crate::stage::{Growth, Spill, clock};
 use crate::tank::{self, Stir, Tank};
 use crate::theme::*;
 use crate::update::{self, Updates};
-use crate::widgets::{Dial, Tip, icon_button, icons, lamp_button, meter, slider, switch};
+use crate::widgets::{Dial, Tip, icon_button, icons, lamp_button, meter, switch};
 
 /// Frames of the song per column of the lens.
 pub const COLUMN: i64 = 4 * spillover_engine::model::HOP as i64;
@@ -132,6 +132,7 @@ pub struct Strip {
 enum Choice {
     Songs(Vec<PathBuf>),
     Output(PathBuf),
+    Models(PathBuf),
     Mix(Mix, PathBuf),
     Nothing,
 }
@@ -171,8 +172,13 @@ pub struct App {
     /// Why the last download failed.
     pub unfetched: Option<String>,
     /// How fast this computer is, on which device.
-    pub machine: Option<(Device, Machine)>,
-    pub measuring: Option<Receiver<(Device, Machine)>>,
+    pub machine: Option<(Place, Machine)>,
+    pub measuring: Option<Receiver<(Place, Machine)>>,
+    /// The GPUs here, once the settings were opened, and whoever is looking for them.
+    gpus: Option<Vec<String>>,
+    counting: Option<Receiver<Vec<String>>>,
+    /// Networks on their way to another folder, and whether they arrived.
+    moving: Option<Receiver<Result<PathBuf, String>>>,
     burn: Burn,
     genie: Genie,
     glyphs: Glyphs,
@@ -198,6 +204,7 @@ impl App {
         let surface = Surface::install(&cc.egui_ctx, settings.boring);
         let ctx = cc.egui_ctx.clone();
         let wake: Wake = Arc::new(move || ctx.request_repaint());
+        models::keep_in(settings.models.clone());
         let mut app = Self {
             lens: Lens::new(&cc.egui_ctx),
             updates: Updates::default(),
@@ -227,6 +234,9 @@ impl App {
             unfetched: None,
             machine: None,
             measuring: None,
+            gpus: None,
+            counting: None,
+            moving: None,
             burn: Burn::default(),
             genie: Genie::default(),
             glyphs: Glyphs::default(),
@@ -456,7 +466,7 @@ impl App {
 
     /// Gives the worker the next song, if it is free and has a model.
     fn feed(&mut self) {
-        if self.run.is_some() || !self.missing.is_empty() {
+        if self.run.is_some() || !self.missing.is_empty() || self.moving.is_some() {
             return;
         }
         let Some(i) = self.songs.iter().position(|s| s.state == State::Waiting) else { return };
@@ -468,7 +478,7 @@ impl App {
         song.state = State::Working;
         song.made = Some((model, quality));
         let id = song.id;
-        self.worker.split(Order { id, song: song.path.clone(), model, quality, device: self.settings.device(), turns: self.settings.turns, output: self.settings.output.clone() });
+        self.worker.split(Order { id, song: song.path.clone(), model, quality, place: self.settings.place(), lamps: !self.settings.hide_lamps, turns: self.settings.turns, output: self.settings.output.clone() });
         self.run = Some(Run {
             id,
             loading: false,
@@ -538,7 +548,7 @@ impl App {
                 self.lens.think(&looks, step as f32 / steps as f32, r.early);
             }
             Note::Settled { start, frames, peaks, ahead, draft } => {
-                let still = self.motion.reduced;
+                let still = self.motion.reduced || self.settings.hide_lamps;
                 if let Some(s) = self.song(id) {
                     for (all, (new, draft)) in s.stems.iter_mut().zip(peaks.into_iter().zip(draft)) {
                         all.truncate(start / PEAK);
@@ -558,7 +568,7 @@ impl App {
                 let film = self.songs.iter_mut().find(|s| s.id == id).map_or(&mut gone, |s| &mut s.film);
                 let sparks = self.lens.spill(columns, if shown && !still { SPARKS } else { 1 }, film, start / COLUMN as usize);
                 if shown && !still {
-                    self.spills.push(Spill::new(sparks, r.start));
+                    self.spills.push(Spill::new(sparks, r.start, self.lens.away()));
                 }
             }
             Note::Saved { folder } => {
@@ -715,6 +725,21 @@ impl App {
         });
     }
 
+    /// Takes the networks along to another folder, without holding up the window.
+    fn move_models(&mut self, ctx: &egui::Context, to: PathBuf) {
+        if self.run.is_some() || self.download.is_some() || self.moving.is_some() {
+            self.say("The networks are in use. Try again when they are not.");
+            return;
+        }
+        let (tell, hear) = channel();
+        self.moving = Some(hear);
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tell.send(models::take_to(&to).map(|()| to));
+            ctx.request_repaint();
+        });
+    }
+
     fn save_mix(&mut self, ctx: &egui::Context, mix: Mix, path: PathBuf) {
         let (tell, hear) = channel();
         self.saving = Some(hear);
@@ -815,12 +840,12 @@ impl App {
                     self.ask(ui.ctx(), || rfd::FileDialog::new().set_title("Where should stems go?").pick_folder().map_or(Choice::Nothing, Choice::Output));
                 }
             });
-            let (folder, bytes) = &self.kept;
+            let (folder, bytes) = &self.kept.clone();
             let title = if *bytes > 0 { format!("Networks take up {} in", crate::setup::gigabytes(*bytes)) } else { "Networks go to".into() };
             ui.label(egui::RichText::new(title).font(legend(12.5)).color(QUIET));
             ui.horizontal(|ui| {
-                path(ui, WIDTH - 88.0, folder);
-                if lamp_button(ui, &mut self.motion, vec2(80.0, 28.0), "Open", false, LAMP).tip("Delete the ones you do not need. They can be downloaded again.").clicked() {
+                path(ui, WIDTH - 152.0, folder);
+                if lamp_button(ui, &mut self.motion, vec2(56.0, 28.0), "Open", false, LAMP).tip("Delete the ones you do not need. They can be downloaded again.").clicked() {
                     let folder = folder.clone();
                     // In a thread, as some desktops take their time to answer.
                     std::thread::spawn(move || {
@@ -828,13 +853,23 @@ impl App {
                         opener::open(folder)
                     });
                 }
+                let free = self.run.is_none() && self.download.is_none() && self.moving.is_none();
+                let text = if self.moving.is_some() { "Moving…" } else { "Change" };
+                let r = ui.add_enabled_ui(free, |ui| lamp_button(ui, &mut self.motion, vec2(80.0, 28.0), text, false, LAMP)).inner;
+                if r.on_disabled_hover_text("Not while they are in use").tip("The networks move along").clicked() {
+                    self.ask(ui.ctx(), || rfd::FileDialog::new().set_title("Where should networks be kept?").pick_folder().map_or(Choice::Nothing, Choice::Models));
+                }
             });
             ui.add_space(4.0);
             switch(ui, &mut self.motion, WIDTH, &mut self.settings.cpu, "Leave the GPU alone").tip("Splits on the processor instead, which takes much longer.");
-            ui.add_enabled_ui(!self.settings.cpu, |ui| self.memory(ui, WIDTH));
+            ui.add_enabled_ui(!self.settings.cpu, |ui| {
+                self.which_gpu(ui, WIDTH);
+                self.memory(ui, WIDTH);
+            });
             if switch(ui, &mut self.motion, WIDTH, &mut self.settings.reduce_motion, "Reduce motion").changed() {
                 self.motion.reduced = self.settings.reduce_motion;
             }
+            switch(ui, &mut self.motion, WIDTH, &mut self.settings.hide_lamps, "Hide the lamps").tip("Leaves only the waveforms.");
             let boring = switch(ui, &mut self.motion, WIDTH, &mut self.settings.boring, "I am boring (OLED black)").tip("Flat and black, without the metal, paper and glass.");
             self.burn.warm(ui.ctx());
             if boring.changed() && !self.motion.reduced {
@@ -850,6 +885,35 @@ impl App {
             }
         });
         self.genie.pop(&mut self.motion, r, shown);
+    }
+
+    /// The choice of GPU, where there is one.
+    fn which_gpu(&mut self, ui: &mut Ui, width: f32) {
+        let Some(gpus) = self.gpus.clone() else {
+            if self.counting.is_none() {
+                let (tell, hear) = channel();
+                self.counting = Some(hear);
+                let ctx = ui.ctx().clone();
+                std::thread::spawn(move || {
+                    let _ = tell.send(spillover_engine::gpus());
+                    ctx.request_repaint();
+                });
+            }
+            return;
+        };
+        if gpus.len() < 2 {
+            return;
+        }
+        ui.label(egui::RichText::new("Split on").font(legend(12.5)).color(QUIET));
+        // One that is gone counts as no choice, here and in the engine.
+        let chosen = self.settings.gpu.clone().filter(|g| gpus.contains(g));
+        for gpu in std::iter::once(None).chain(gpus.into_iter().map(Some)) {
+            let name = gpu.as_deref().unwrap_or("Automatic");
+            if lamp_button(ui, &mut self.motion, vec2(width, 28.0), name, chosen == gpu, LAMP).clicked() {
+                self.settings.gpu = gpu;
+            }
+        }
+        ui.add_space(4.0);
     }
 
     /// Whether the networks take turns on the GPU.
@@ -1076,12 +1140,6 @@ impl App {
                 ui.painter().text(time.left_center() - vec2(0.0, 9.0), Align2::LEFT_CENTER, clock(self.player.position().min(frames)), legend(21.0), LEGEND);
                 ui.painter().text(time.left_center() + vec2(0.0, 12.0), Align2::LEFT_CENTER, clock(frames), legend(13.0), QUIET);
             }
-            let volume = slider(ui, &mut self.motion, 100.0, &mut self.settings.volume, 0.8, "Volume", LEGEND);
-            if volume.changed() {
-                self.player.set_volume(self.settings.volume);
-            }
-            volume.tip("Volume");
-            ui.add_space(12.0);
 
             let changed = self.shown().is_some_and(|s| s.made.is_some_and(|m| m != (self.settings.model(), self.settings.quality())));
             let buttons = if done { 88.0 + 88.0 + 100.0 + if changed { 94.0 } else { 0.0 } } else if working { 84.0 } else { 0.0 };
@@ -1238,7 +1296,8 @@ impl App {
                 let place = |i: usize| text[..i].bytes().filter(|b| *b != b' ').count() % 4;
                 self.lens.write(text, place);
             }
-            None if self.run.as_ref().is_none_or(|r| !r.heard) => self.lens.clear(),
+            // The first part of a song may be on show already.
+            None if self.run.as_ref().is_none_or(|r| r.count == 0) => self.lens.clear(),
             None => {}
         }
         self.sign = sign;
@@ -1276,6 +1335,7 @@ impl App {
             match choice {
                 Choice::Songs(p) => self.add(p),
                 Choice::Output(p) => self.settings.output = p,
+                Choice::Models(p) => self.move_models(ctx, p),
                 Choice::Mix(mix, path) => self.save_mix(ctx, mix, path),
                 Choice::Nothing => {}
             }
@@ -1290,6 +1350,21 @@ impl App {
                 self.say("The mix could not be saved");
             }
             _ => {}
+        }
+        if let Some(found) = self.counting.as_ref().and_then(|c| c.try_recv().ok()) {
+            (self.gpus, self.counting) = (Some(found), None);
+        }
+        if let Some(Ok(end)) = self.moving.as_ref().map(|m| m.try_recv()) {
+            self.moving = None;
+            match end {
+                Ok(folder) => {
+                    models::keep_in(Some(folder.clone()));
+                    self.settings.models = Some(folder);
+                    self.say("Networks are kept in the new folder now");
+                }
+                Err(e) => self.say(format!("The networks stay where they are: {e}")),
+            }
+            self.look_for_models();
         }
         match self.measuring.as_ref().map(|m| m.try_recv()) {
             Some(Ok(found)) => (self.machine, self.measuring) = (Some(found), None),
@@ -1471,7 +1546,7 @@ impl eframe::App for App {
         }
         self.focused = focused;
         self.follow(dt);
-        let lens = self.lens.step(dt, self.motion.reduced);
+        let lens = self.lens.step(dt, self.motion.reduced || self.settings.hide_lamps);
 
         let full = ui.max_rect();
         self.surface.plate(ui.painter(), full);

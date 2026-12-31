@@ -28,6 +28,8 @@ pub enum Device {
 pub struct Options {
     pub model: Model,
     pub device: Device,
+    /// Name of the GPU to use, one of [`crate::gpus`]. The best one if not said, or if it is gone.
+    pub gpu: Option<String>,
     /// Stems to separate. The large model skips the networks it does not need.
     pub stems: Vec<Stem>,
     /// Whether the networks take turns on the GPU, which needs less memory and more time, and
@@ -163,7 +165,7 @@ impl Splitter {
     }
 
     fn on_gpu(folders: &[PathBuf], options: &Options, tight: bool) -> Result<(Box<dyn Engine + Send>, String), Error> {
-        let (gpu, name) = Gpu::open()?;
+        let (gpu, name) = Gpu::open(options.gpu.as_deref())?;
         let tight = tight || options.turns.is_none() && gpu.memory.is_some_and(|m| m < options.model.memory());
         let nets = Nets::load(gpu, folders, options, tight)?;
         match nets.on.trouble() {

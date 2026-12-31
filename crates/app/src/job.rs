@@ -6,10 +6,11 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use spillover_engine::{Audio, Device, Error, Event, Look, Model, Options, Quality, Splitter, Stem, decode, dsp, folder_name, wav};
+use spillover_engine::{Audio, Error, Event, Look, Model, Options, Quality, Splitter, Stem, decode, dsp, folder_name, wav};
 use spillover_models as models;
 
 use crate::bank::{Bank, Filler, peaks};
+use crate::settings::Place;
 
 /// The model leaves memory after this long without work.
 const IDLE: Duration = Duration::from_secs(30);
@@ -20,7 +21,9 @@ pub struct Order {
     pub song: PathBuf,
     pub model: Model,
     pub quality: Quality,
-    pub device: Device,
+    pub place: Place,
+    /// Whether anyone watches the lamps.
+    pub lamps: bool,
     pub turns: Option<bool>,
     pub output: PathBuf,
 }
@@ -131,7 +134,7 @@ fn at_bank_rate(a: &Audio) -> [Vec<f32>; 2] {
 }
 
 /// A splitter, and what it was loaded for.
-type Loaded = ((Model, Device, Option<bool>), Splitter);
+type Loaded = ((Model, Place, Option<bool>, Vec<PathBuf>), Splitter);
 
 fn split(order: &Order, loaded: &mut Option<Loaded>, stop: &AtomicBool, tell: &dyn Fn(Note)) -> Result<PathBuf, Error> {
     let stopped = || stop.load(Relaxed);
@@ -139,12 +142,14 @@ fn split(order: &Order, loaded: &mut Option<Loaded>, stop: &AtomicBool, tell: &d
     if song.is_empty() {
         return Err(Error::Empty);
     }
-    if !loaded.as_ref().is_some_and(|(kind, _)| *kind == (order.model, order.device, order.turns)) {
+    let kind = (order.model, order.place.clone(), order.turns, models::folders());
+    if loaded.as_ref().is_none_or(|(k, _)| *k != kind) {
         tell(Note::Loading);
         // Free the old one first: both may not fit.
         *loaded = None;
-        let options = Options { model: order.model, device: order.device, stems: Stem::ALL.to_vec(), turns: order.turns };
-        *loaded = Some(((order.model, order.device, order.turns), Splitter::load(&models::folders(), &options)?));
+        let options = Options { model: order.model, device: order.place.0, gpu: order.place.1.clone(), stems: Stem::ALL.to_vec(), turns: order.turns };
+        let splitter = Splitter::load(&kind.3, &options)?;
+        *loaded = Some((kind, splitter));
     }
     let (_, splitter) = loaded.as_mut().expect("just loaded");
     if stopped() {
@@ -171,7 +176,7 @@ fn split(order: &Order, loaded: &mut Option<Loaded>, stop: &AtomicBool, tell: &d
             }
         });
     };
-    let stems = splitter.split(&song, order.quality, true, &mut hear, &stopped)?;
+    let stems = splitter.split(&song, order.quality, order.lamps, &mut hear, &stopped)?;
     let folder = make_folder(&order.output, &folder_name(&order.song, order.model, order.quality))?;
     for (stem, sound) in &stems {
         wav::save(&stem_file(&folder, *stem), sound, song.rate)?;

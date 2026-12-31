@@ -43,6 +43,7 @@ fn main() {
         &Options {
             model,
             device,
+            gpu: None,
             stems, turns: None },
     )
     .expect("the model loads");

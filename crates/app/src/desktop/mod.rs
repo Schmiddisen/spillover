@@ -1,4 +1,5 @@
-//! What the window toolkit leaves out on Linux: dragging files between programs.
+//! What the window toolkit leaves out on Linux: dragging files between programs, and the
+//! window's icon on Wayland.
 
 use std::path::PathBuf;
 
@@ -30,6 +31,7 @@ mod linux {
     use super::*;
     use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
     use std::sync::mpsc::{Receiver, Sender, channel};
+    use winit::platform::wayland::WindowExtWayland;
 
     enum Back {
         Wayland(wayland::Link),
@@ -45,13 +47,14 @@ mod linux {
     }
 
     impl Desktop {
-        pub fn new(window: &(impl HasDisplayHandle + HasWindowHandle), wake: Wake) -> Self {
+        pub fn new(window: &eframe::CreationContext, wake: Wake) -> Self {
             let (tx, rx) = channel();
+            let toplevel = window.winit_window().and_then(|w| w.xdg_toplevel());
             let handles = (window.display_handle().map(|h| h.as_raw()), window.window_handle().map(|h| h.as_raw()));
             let back = match handles {
                 (Ok(RawDisplayHandle::Wayland(d)), Ok(RawWindowHandle::Wayland(w))) => {
-                    // SAFETY: both pointers belong to the live window; `close` runs before it goes away.
-                    match unsafe { wayland::Link::new(d.display.as_ptr(), w.surface.as_ptr(), tx.clone(), wake.clone()) } {
+                    // SAFETY: all pointers belong to the live window; `close` runs before it goes away.
+                    match unsafe { wayland::Link::new(d.display.as_ptr(), w.surface.as_ptr(), toplevel, tx.clone(), wake.clone()) } {
                         Ok(link) => Back::Wayland(link),
                         Err(_) => Back::None,
                     }

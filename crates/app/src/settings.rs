@@ -6,6 +6,8 @@ use spillover_engine::{Device, Model, Quality};
 
 pub const LEAST: [f32; 2] = [820.0, 640.0];
 
+pub type Place = (Device, Option<String>);
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -14,11 +16,17 @@ pub struct Settings {
     pub quality: Option<usize>,
     /// Use the processor even if there is a GPU.
     pub cpu: bool,
+    /// Name of the GPU to use, if not left to the engine.
+    pub gpu: Option<String>,
+    /// Where networks are kept, if not in the usual folder.
+    pub models: Option<PathBuf>,
     /// Whether networks take turns on the GPU, if not left to the engine.
     pub turns: Option<bool>,
     /// Where stems go; a folder per song is made inside.
     pub output: PathBuf,
     pub reduce_motion: bool,
+    /// Leave only the waveforms.
+    pub hide_lamps: bool,
     /// Flat and black.
     pub boring: bool,
     /// Seconds of work per second of song, as measured, by [`Settings::kind`].
@@ -36,7 +44,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         let music = dirs::audio_dir().or_else(dirs::home_dir).unwrap_or_else(std::env::temp_dir);
-        Self { large: false, quality: None, cpu: false, turns: None, output: music.join("Spillover"), reduce_motion: false, boring: false, speeds: BTreeMap::new(), volume: 0.8, window: [1080.0, 760.0], updates: true, asked: 0, latest: String::new() }
+        Self { large: false, quality: None, cpu: false, gpu: None, models: None, turns: None, output: music.join("Spillover"), reduce_motion: false, hide_lamps: false, boring: false, speeds: BTreeMap::new(), volume: 0.8, window: [1080.0, 760.0], updates: true, asked: 0, latest: String::new() }
     }
 }
 
@@ -61,11 +69,17 @@ impl Settings {
             (_, Some(true)) => "GPU in turns",
             _ => "GPU",
         };
-        format!("{} {} {on}", model.title(), quality.name())
+        let which = self.gpu.as_ref().filter(|_| !self.cpu).map_or(String::new(), |g| format!(" {g}"));
+        format!("{} {} {on}{which}", model.title(), quality.name())
     }
 
     pub fn device(&self) -> Device {
         if self.cpu { Device::Cpu } else { Device::Auto }
+    }
+
+    /// What to work on: the kind of device, and which one.
+    pub fn place(&self) -> Place {
+        (self.device(), self.gpu.clone().filter(|_| !self.cpu))
     }
 
     pub fn load(path: &Path) -> Self {

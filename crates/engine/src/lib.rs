@@ -17,6 +17,7 @@ mod splitter;
 pub mod wav;
 
 pub use decode::{Audio, decode, is_supported};
+pub use gpu::gpus;
 pub use machine::Machine;
 pub use model::{Model, Quality, Stem, folder_name};
 pub use splitter::{Device, Event, Look, Options, Splitter, Stems, locate};

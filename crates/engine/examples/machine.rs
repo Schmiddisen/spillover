@@ -4,7 +4,7 @@ use spillover_engine::{Device, Machine, Model};
 
 fn main() {
     for device in [Device::Auto, Device::Cpu] {
-        let m = Machine::measure(device);
+        let m = Machine::measure(device, None);
         println!("{m:?}");
         for model in Model::ALL {
             for q in model.qualities() {

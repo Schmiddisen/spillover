@@ -14,7 +14,7 @@ use crate::motion::{Feel, QUICK, SMOOTH};
 use crate::theme::*;
 use crate::widgets::{Tip, icons, lamp_button, slider};
 
-/// Width of the controls beside each lane.
+/// Width of the controls beside each lane, and of the space beside the song above them.
 const CONTROLS: f32 = 238.0;
 /// Seconds a lamp falls, and by how much the last one of a batch sets out later.
 const FALL: f32 = 0.62;
@@ -26,6 +26,8 @@ pub struct Spill {
     /// Where in the song the first column of the matrix was, and how much one column is, in frames.
     start: f32,
     column: f32,
+    /// Columns by which the picture was still on its way when they let go.
+    away: f32,
     born: Instant,
 }
 
@@ -39,8 +41,8 @@ pub struct Growth {
 }
 
 impl Spill {
-    pub fn new(sparks: Vec<Spark>, start: i64) -> Self {
-        Self { sparks, start: start as f32, column: COLUMN as f32, born: Instant::now() }
+    pub fn new(sparks: Vec<Spark>, start: i64, away: f32) -> Self {
+        Self { sparks, start: start as f32, column: COLUMN as f32, away, born: Instant::now() }
     }
 
     pub fn over(&self) -> bool {
@@ -104,13 +106,19 @@ impl App {
         let scale = ui.ctx().pixels_per_point();
 
         // The welcome takes the place of everything but the lens.
-        let strip = Rect::from_min_size(body.min, vec2(body.width(), 46.0));
+        let strip = Rect::from_min_max(body.min + vec2(CONTROLS, 0.0), pos2(body.right(), body.top() + 46.0));
         let above = self.motion.to("strip", if new { 0.0 } else { 66.0 }, SMOOTH);
         let below = if new { 330.0 } else { 4.0 * 38.0 + 3.0 * 6.0 + 30.0 };
         let top = body.top() + above;
         let matrix = Lens::fit(Rect::from_min_max(pos2(body.left() + 7.0, top + 7.0), pos2(body.right() - 7.0, body.bottom() - below - 23.0)), scale);
         let full = matrix.expand(6.0);
         let well = full.with_max_y(full.bottom() + 10.0);
+        // Closes like a shutter when the lamps are hidden. The welcome needs them.
+        let hidden = self.settings.hide_lamps && !new;
+        let open = self.motion.to("lamps", if hidden { 0.0 } else { 1.0 }, SMOOTH).clamp(0.0, 1.0);
+        let lanes = Rect::from_min_max(pos2(body.left(), lerp(top..=well.bottom() + 30.0, open)), body.max);
+        let well = well.with_max_y((lanes.top() - 30.0).max(well.top()));
+        let visible = well.height() > 8.0;
 
         // What the lens looks at.
         let again = finished && !self.greets();
@@ -118,15 +126,37 @@ impl App {
         let page = self.page(at);
         let view = match &self.run {
             Some(r) if working && r.count > 0 => Some((r.start as f32, r.len as f32)),
-            _ if finished => Some((page * COLUMN as f32, (TIMES as i64 * COLUMN) as f32)),
+            _ if finished && visible => Some((page * COLUMN as f32, (TIMES as i64 * COLUMN) as f32)),
             _ => None,
         };
         if !new {
             self.strip(ui, strip);
             if let Some(view) = view {
-                self.beam(ui.painter(), strip, well, view);
+                self.beam(ui.painter(), strip, visible.then_some(well), view);
             }
         }
+        if visible {
+            self.lamps(ui, matrix, well, page, again, working);
+        }
+        if new {
+            self.welcome(ui, Rect::from_min_max(pos2(body.left(), well.bottom() + 14.0), body.max));
+            return;
+        }
+
+        let height = (lanes.height() - 3.0 * 6.0) / 4.0;
+        let rows: [Rect; 4] = std::array::from_fn(|i| Rect::from_min_size(lanes.min + vec2(0.0, i as f32 * (height + 6.0)), vec2(lanes.width(), height)));
+        for (i, row) in rows.into_iter().enumerate() {
+            self.lane(ui, i, row, frame);
+        }
+        self.card(ui, if hidden { lanes } else { matrix });
+        if !hidden {
+            self.fall(ui.painter(), matrix, rows);
+        }
+    }
+
+    /// The lens with its lamps, of which only what lies in `well` shows.
+    fn lamps(&mut self, ui: &mut Ui, matrix: Rect, well: Rect, page: f32, again: bool, working: bool) {
+        let at = self.playhead as f32 / COLUMN as f32;
         self.surface.well(ui.painter(), well, 6);
         let p = ui.painter().with_clip_rect(well.shrink(1.0));
         let strength = self.motion.to("lens light", if self.covered() { 0.25 } else { 1.0 }, QUICK);
@@ -134,7 +164,7 @@ impl App {
         let up = self.motion.from("again", 0.0, (again && self.spills.is_empty()) as u8 as f32, Feel(7.0, 1.0));
         if again {
             let audible = self.gains().map(|g| g > 0.0);
-            let left = self.motion.to(("page", self.shown_id()), page, SMOOTH).round() as i64;
+            let left = self.motion.to(("page", self.shown_id()), page, SMOOTH).max(0.0);
             let playing = self.motion.to("sweep", self.player.playing() as u8 as f32, SMOOTH);
             // Apart, as the song holds the film.
             if let Some(film) = self.lent_film() {
@@ -144,22 +174,9 @@ impl App {
         }
         self.lens.draw(&p, matrix, if again { strength * up } else { strength }, again);
         if again {
-            self.seek_in_lens(ui, matrix, page);
+            self.seek_in_lens(ui, matrix.intersect(well), page);
         }
         self.steps(&p, Rect::from_min_max(pos2(matrix.left(), matrix.bottom() + 3.0), pos2(matrix.right(), matrix.bottom() + 8.0)), working);
-        if new {
-            self.welcome(ui, Rect::from_min_max(pos2(body.left(), well.bottom() + 14.0), body.max));
-            return;
-        }
-        self.card(ui, matrix);
-
-        let lanes = Rect::from_min_max(pos2(body.left(), well.bottom() + 30.0), body.max);
-        let height = (lanes.height() - 3.0 * 6.0) / 4.0;
-        let rows: [Rect; 4] = std::array::from_fn(|i| Rect::from_min_size(lanes.min + vec2(0.0, i as f32 * (height + 6.0)), vec2(lanes.width(), height)));
-        for (i, row) in rows.into_iter().enumerate() {
-            self.lane(ui, i, row, frame);
-        }
-        self.fall(ui.painter(), matrix, rows);
     }
 
     /// The first column of the film to show when column `at` plays. Pages turn as a whole,
@@ -179,21 +196,27 @@ impl App {
         r.on_hover_cursor(CursorIcon::PointingHand);
     }
 
-    /// The whole song. What is split already steps back; a bracket holds the part under the lens.
+    /// The whole song, in line with its stems. A bracket holds the part being worked on.
     fn strip(&mut self, ui: &mut Ui, rect: Rect) {
         self.surface.well(ui.painter(), rect, 5);
-        let inner = rect.shrink2(vec2(8.0, 6.0));
+        ui.painter().text(pos2(rect.left() - CONTROLS + 24.0, rect.center().y), Align2::LEFT_CENTER, "Song", body(14.5), LEGEND);
+        // As wide as all the controls of a stem.
+        let line = Rect::from_center_size(pos2(rect.left() - CONTROLS + 156.0, rect.center().y), vec2(140.0, 24.0));
+        ui.scope_builder(egui::UiBuilder::new().max_rect(line).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
+            let volume = slider(ui, &mut self.motion, 138.0, &mut self.settings.volume, 0.8, "Volume", LEGEND);
+            if volume.changed() {
+                self.player.set_volume(self.settings.volume);
+            }
+            volume.tip("Volume");
+        });
+        let inner = strip_wave(rect);
         let Some(song) = self.shown() else { return };
-        let (frames, settled) = (song.frames, song.settled as f32);
+        let frames = song.frames;
         if frames == 0 {
             return;
         }
-        let done = matches!(song.state, State::Done(_));
         let played = self.playhead as f32;
-        wave(ui.painter(), inner, &song.peaks, frames, |f| {
-            let color = if f < played { LAMP } else if f < settled && !done { shade(QUIET, -0.45) } else { QUIET };
-            (1.0, color)
-        });
+        wave(ui.painter(), inner, &song.peaks, frames, |f| (1.0, if f < played { LAMP } else { QUIET }));
         self.playhead(ui.painter(), inner, frames);
         self.seekable(ui, "strip", inner, frames);
     }
@@ -206,7 +229,7 @@ impl App {
         }
     }
 
-    fn seekable(&mut self, ui: &mut Ui, id: impl std::hash::Hash + std::fmt::Debug, inner: Rect, frames: usize) {
+    fn seekable(&mut self, ui: &mut Ui, id: impl std::hash::Hash + std::fmt::Debug, inner: Rect, frames: usize) -> egui::Response {
         let r = ui.interact(inner, egui::Id::unique(("seek", id)), Sense::click_and_drag());
         r.widget_info(|| WidgetInfo::labeled(Role::Slider, true, "Place in the song"));
         if (r.clicked() || r.dragged())
@@ -218,13 +241,13 @@ impl App {
         if let Some(at) = r.hover_pos() {
             ui.painter().vline(at.x, inner.y_range(), Stroke::new(1.0, light(60)));
         }
-        r.on_hover_cursor(CursorIcon::PointingHand);
+        r.on_hover_cursor(CursorIcon::PointingHand)
     }
 
-    /// Light from the bracket on the strip down to the lens.
-    fn beam(&mut self, p: &Painter, strip: Rect, well: Rect, (start, len): (f32, f32)) {
+    /// The bracket on the strip, and light from there down to the lens.
+    fn beam(&mut self, p: &Painter, strip: Rect, well: Option<Rect>, (start, len): (f32, f32)) {
         let Some(frames) = self.shown().map(|s| s.frames as f32).filter(|f| *f > 0.0) else { return };
-        let inner = strip.shrink2(vec2(8.0, 6.0));
+        let inner = strip_wave(strip);
         let place = |f: f32| lerp(inner.x_range(), (f / frames).clamp(0.0, 1.0));
         let left = self.motion.to("beam left", place(start), Feel(20.0, 1.0));
         let right = self.motion.to("beam right", place(start + len), Feel(20.0, 1.0)).max(left + 3.0);
@@ -232,9 +255,7 @@ impl App {
         p.rect_filled(bracket, 2, LAMP.gamma_multiply(0.14));
         p.rect_stroke(bracket, 2, Stroke::new(1.4, LAMP), StrokeKind::Inside);
         let (a, b) = (LAMP.gamma_multiply(0.30), LAMP.gamma_multiply(0.03));
-        if flat() {
-            return;
-        }
+        let Some(well) = well.filter(|_| !flat()) else { return };
         let mut m = Mesh::default();
         for (at, c) in [(pos2(left, strip.bottom()), a), (pos2(right, strip.bottom()), a), (pos2(well.right() - 4.0, well.top()), b), (pos2(well.left() + 4.0, well.top()), b)] {
             m.colored_vertex(at, c);
@@ -371,30 +392,32 @@ impl App {
         let inner = lane_wave(well);
         let Some(song) = self.shown() else { return };
         let (frames, done) = (song.frames, matches!(song.state, State::Done(_)));
-        let played = self.playhead as f32;
         let gain = self.gains()[i];
         let settled = song.settled as f32;
         let ages: Vec<(&Growth, f32)> = song.growing.iter().map(|g| (g, g.born.elapsed().as_secs_f32())).collect();
-        let still = self.motion.reduced;
+        let (still, hidden) = (self.motion.reduced, self.settings.hide_lamps);
+        // Height of the lane at a frame, and how much of it is split for good, 0..=1. Parts
+        // overlap, and the latest lamps count.
+        let known = |f: f32| {
+            let (grown, landed) = if still { (1.0, 1.0) } else { ages.iter().rev().find_map(|(g, age)| g.at(f, *age)).unwrap_or((1.0, 1.0)) };
+            // A draft is where lamps landed: the network will hear this again.
+            if f < settled { (grown, landed) } else { (if hidden { 0.0 } else { grown }, 0.0) }
+        };
         let p = ui.painter();
         // Peaks of stems are lower than those of songs, and lanes are all about seeing them.
         wave(p, inner, &song.stems[i], frames, |f| {
-            // Parts overlap, and the latest lamps count.
-            let (grown, landed) = if still { (1.0, 1.0) } else { ages.iter().rev().find_map(|(g, age)| g.at(f, *age)).unwrap_or((1.0, 1.0)) };
-            let c = if gain == 0.0 {
-                shade(color, -0.72)
-            } else if f < played {
-                shade(color, 0.28)
-            } else if f < settled {
-                shade(color, -0.55 + 0.43 * landed)
-            } else {
-                // A draft: the network will hear this again.
-                shade(color, -0.55)
-            };
+            let (grown, split) = known(f);
+            // The colour of the song above, until there is a stem to hear.
+            let c = if gain == 0.0 { mix(shade(QUIET, -0.72), shade(color, -0.72), split) } else { mix(QUIET, shade(color, -0.12), split) };
             (grown * (0.35 + 0.65 * gain.sqrt()), c)
         });
         self.playhead(p, inner, frames);
-        self.seekable(ui, i, inner, frames);
+        let split = |at: Pos2| known((at.x - inner.left()) / inner.width() * frames as f32).1 > 0.5;
+        let waits = frames > 0 && ui.input(|i| i.pointer.hover_pos()).is_some_and(|at| !split(at));
+        let r = self.seekable(ui, i, inner, frames);
+        if waits {
+            r.on_hover_text_at_pointer("Not split yet, plays the original song");
+        }
 
         if done {
             let grip = Rect::from_center_size(pos2(well.right() - 15.0, well.center().y), vec2(18.0, 26.0));
@@ -428,7 +451,7 @@ impl App {
                 if t >= 1.0 {
                     continue;
                 }
-                let from: Pos2 = pos2(matrix.left() + (s.time + 0.5) * cell.x, matrix.bottom() - (s.pitch + 0.5) * cell.y);
+                let from: Pos2 = pos2((matrix.left() + (s.time + spill.away + 0.5) * cell.x).min(matrix.right()), matrix.bottom() - (s.pitch + 0.5) * cell.y);
                 if !audible[s.stem] {
                     let color = STEMS[s.stem].gamma_multiply(0.6 * s.glow * (1.0 - 2.5 * t).max(0.0));
                     mesh.add_colored_rect(Rect::from_center_size(from, vec2(1.0, 1.0) * cell.min_elem() * 0.85), color);
@@ -452,6 +475,11 @@ impl App {
 /// Where the waveform goes in a lane. The end belongs to the handle.
 fn lane_wave(well: Rect) -> Rect {
     Rect::from_min_max(well.min + vec2(8.0, 5.0), well.max - vec2(30.0, 5.0))
+}
+
+/// The same for the song above, so that every moment lies over itself in the stems.
+fn strip_wave(well: Rect) -> Rect {
+    Rect::from_x_y_ranges(lane_wave(well).x_range(), well.y_range().shrink(6.0))
 }
 
 /// Minutes and seconds.

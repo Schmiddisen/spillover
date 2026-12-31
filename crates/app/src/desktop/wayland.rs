@@ -1,5 +1,5 @@
-//! File drags on Wayland, over the connection the window
-//! already has. Runs on its own thread with its own event queue.
+//! File drags on Wayland, and the window's icon, over the connection the window
+//! already has. Drags run on a thread of their own with its own event queue.
 
 use std::fs::File;
 use std::io::{Read, Write};
@@ -7,12 +7,15 @@ use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 
+use eframe::egui;
 use wayland_backend::client::{Backend, ObjectId};
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::{
     wl_buffer, wl_compositor, wl_data_device, wl_data_device_manager, wl_data_offer, wl_data_source, wl_pointer, wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_surface,
 };
 use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum, delegate_noop, event_created_child};
+use wayland_protocols::xdg::shell::client::xdg_toplevel;
+use wayland_protocols::xdg::toplevel_icon::v1::client::{xdg_toplevel_icon_manager_v1, xdg_toplevel_icon_v1};
 use wl_data_device_manager::DndAction;
 
 use super::{News, Wake, paths_in};
@@ -65,22 +68,30 @@ fn read(offer: &Shared) -> std::sync::MutexGuard<'_, Offer> {
 
 impl Link {
     /// # Safety
-    /// `display` and `surface` must be live `wl_display` and `wl_surface` pointers
-    /// and stay so until the link is dropped.
-    pub unsafe fn new(display: *mut std::ffi::c_void, surface: *mut std::ffi::c_void, news: Sender<News>, wake: Wake) -> Result<Self, Box<dyn std::error::Error>> {
+    /// `display`, `surface` and `toplevel` must be live `wl_display`, `wl_surface` and
+    /// `xdg_toplevel` pointers and stay so until the link is dropped.
+    pub unsafe fn new(display: *mut std::ffi::c_void, surface: *mut std::ffi::c_void, toplevel: Option<std::ptr::NonNull<std::ffi::c_void>>, news: Sender<News>, wake: Wake) -> Result<Self, Box<dyn std::error::Error>> {
         // SAFETY: promised by the caller.
         let (backend, id) = unsafe { (Backend::from_foreign_display(display.cast()), ObjectId::from_ptr(wl_surface::WlSurface::interface(), surface.cast())?) };
         let connection = Connection::from_backend(backend);
         let window = wl_surface::WlSurface::from_id(&connection, id)?;
         let (globals, queue) = registry_queue_init::<State>(&connection)?;
         let qh = queue.handle();
+        // SAFETY: promised by the caller.
+        if let Some(id) = toplevel.and_then(|t| unsafe { ObjectId::from_ptr(xdg_toplevel::XdgToplevel::interface(), t.as_ptr().cast()) }.ok()) {
+            let toplevel = xdg_toplevel::XdgToplevel::from_id(&connection, id)?;
+            if let (Ok(manager), Ok(shm)) = (globals.bind(&qh, 1..=1, ()), globals.bind(&qh, 1..=1, ())) {
+                name_tag(&manager, &toplevel, &shm, &qh);
+            }
+        }
         let seat: wl_seat::WlSeat = globals.bind(&qh, 1..=5, ())?;
         let manager: wl_data_device_manager::WlDataDeviceManager = globals.bind(&qh, 3..=3, ())?;
         let device = manager.get_data_device(&seat, &qh, ());
         let icon = (|| {
             let compositor: wl_compositor::WlCompositor = globals.bind(&qh, 1..=4, ()).ok()?;
             let shm: wl_shm::WlShm = globals.bind(&qh, 1..=1, ()).ok()?;
-            Some((compositor.create_surface(&qh, ()), picture(&shm, &qh)?))
+            let tile = eframe::icon_data::from_png_bytes(include_bytes!("../../assets/drag.png")).ok()?;
+            Some((compositor.create_surface(&qh, ()), picture(&tile, &shm, &qh)?))
         })();
         // SAFETY: eventfd returns a fresh descriptor or -1, checked before use.
         let bell = unsafe {
@@ -200,9 +211,41 @@ impl State {
     }
 }
 
-/// The little sound tile that follows the pointer, as premultiplied BGRA.
-fn picture(shm: &wl_shm::WlShm, qh: &QueueHandle<State>) -> Option<wl_buffer::WlBuffer> {
-    let img = eframe::icon_data::from_png_bytes(include_bytes!("../../assets/drag.png")).ok()?;
+/// Gives the window its icon. Without this, desktops only know the one of an installed
+/// `spillover.desktop`, which there is none of beside an unpacked download.
+fn name_tag(manager: &xdg_toplevel_icon_manager_v1::XdgToplevelIconManagerV1, window: &xdg_toplevel::XdgToplevel, shm: &wl_shm::WlShm, qh: &QueueHandle<State>) {
+    let Ok(mut img) = eframe::icon_data::from_png_bytes(include_bytes!("../../assets/icon.png")) else { return };
+    let icon = manager.create_icon(qh, ());
+    while img.width > 32 {
+        img = half(&img);
+        // Never destroyed, as the desktop may read it later.
+        if let Some(buffer) = picture(&img, shm, qh) {
+            icon.add_buffer(&buffer, 1);
+        }
+    }
+    // Shows from the next frame on.
+    manager.set_icon(window, Some(&icon));
+    icon.destroy();
+    manager.destroy();
+}
+
+/// Half as wide and high. Every pixel is the average of four, of which clear ones have no say
+/// in the colour.
+fn half(img: &egui::IconData) -> egui::IconData {
+    let (w, h) = (img.width as usize / 2, img.height as usize / 2);
+    let at = |x: usize, y: usize| &img.rgba[(y * img.width as usize + x) * 4..][..4];
+    let mut rgba = Vec::with_capacity(w * h * 4);
+    for (x, y) in (0..w * h).map(|i| (i % w * 2, i / w * 2)) {
+        let four = [at(x, y), at(x + 1, y), at(x, y + 1), at(x + 1, y + 1)];
+        let alpha: u32 = four.iter().map(|p| p[3] as u32).sum();
+        rgba.extend((0..3).map(|c| (four.iter().map(|p| p[c] as u32 * p[3] as u32).sum::<u32>() / alpha.max(1)) as u8));
+        rgba.push((alpha / 4) as u8);
+    }
+    egui::IconData { rgba, width: w as u32, height: h as u32 }
+}
+
+/// A picture for the desktop, as premultiplied BGRA.
+fn picture(img: &egui::IconData, shm: &wl_shm::WlShm, qh: &QueueHandle<State>) -> Option<wl_buffer::WlBuffer> {
     let (w, h) = (img.width as i32, img.height as i32);
     let bytes: Vec<u8> = img
         .rgba
@@ -216,7 +259,7 @@ fn picture(shm: &wl_shm::WlShm, qh: &QueueHandle<State>) -> Option<wl_buffer::Wl
         .collect();
     // SAFETY: memfd_create returns a fresh descriptor or -1, checked before use.
     let mut file = unsafe {
-        let fd = libc::memfd_create(c"spillover-drag".as_ptr(), libc::MFD_CLOEXEC);
+        let fd = libc::memfd_create(c"spillover-picture".as_ptr(), libc::MFD_CLOEXEC);
         if fd < 0 {
             return None;
         }
@@ -371,9 +414,24 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
     fn event(_: &mut Self, _: &wl_registry::WlRegistry, _: wl_registry::Event, _: &GlobalListContents, _: &Connection, _: &QueueHandle<Self>) {}
 }
 
+delegate_noop!(State: ignore xdg_toplevel_icon_manager_v1::XdgToplevelIconManagerV1);
+delegate_noop!(State: xdg_toplevel_icon_v1::XdgToplevelIconV1);
 delegate_noop!(State: ignore wl_shm::WlShm);
 delegate_noop!(State: ignore wl_buffer::WlBuffer);
 delegate_noop!(State: ignore wl_surface::WlSurface);
 delegate_noop!(State: wl_shm_pool::WlShmPool);
 delegate_noop!(State: wl_compositor::WlCompositor);
 delegate_noop!(State: wl_data_device_manager::WlDataDeviceManager);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn small_icons_keep_their_edges() {
+        let clear = [255, 0, 0, 0];
+        let green = [0, 200, 0, 255];
+        let img = egui::IconData { rgba: [green, clear, green, green, clear, clear, green, green].concat(), width: 4, height: 2 };
+        assert_eq!(half(&img).rgba, [0, 200, 0, 63, 0, 200, 0, 255]);
+    }
+}

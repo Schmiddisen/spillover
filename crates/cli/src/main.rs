@@ -162,7 +162,7 @@ fn run(w: &Wishes) -> Result<bool, String> {
         }
         fetch(w.model)?;
     }
-    let options = Options { model: w.model, device: w.device, stems: w.stems.clone(), turns: w.turns };
+    let options = Options { model: w.model, device: w.device, gpu: None, stems: w.stems.clone(), turns: w.turns };
     let mut splitter = Splitter::load(&folders, &options).map_err(|e| e.to_string())?;
     eprintln!("{} on {}", w.model.name(), splitter.device);
     if let Some(e) = &splitter.trouble {

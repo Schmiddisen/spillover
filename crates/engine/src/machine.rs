@@ -18,9 +18,9 @@ pub struct Machine {
 }
 
 impl Machine {
-    pub fn measure(device: Device) -> Self {
+    pub fn measure(device: Device, gpu: Option<&str>) -> Self {
         if device != Device::Cpu
-            && let Ok((gpu, name)) = Gpu::open()
+            && let Ok((gpu, name)) = Gpu::open(gpu)
         {
             return Self { name, gpu: true, speed: gpu.speed(TRIAL) };
         }

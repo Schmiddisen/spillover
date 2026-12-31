@@ -20,14 +20,30 @@ fn sources() -> Vec<Source> {
     all.map(|(name, url)| (name, url.into())).into()
 }
 
+/// Where someone wants the networks, if not in the usual folder.
+static CHOSEN: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+fn chosen() -> Option<PathBuf> {
+    CHOSEN.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// Looks for networks in `folder` first from now on, and puts new ones there.
+pub fn keep_in(folder: Option<PathBuf>) {
+    *CHOSEN.lock().unwrap_or_else(|e| e.into_inner()) = folder;
+}
+
 pub fn own_folder() -> PathBuf {
+    chosen().unwrap_or_else(usual_folder)
+}
+
+fn usual_folder() -> PathBuf {
     dirs::data_local_dir().unwrap_or_else(std::env::temp_dir).join("Spillover").join("models")
 }
 
-/// Our own folder, then the cache of the original, which may have them already.
+/// Our own folders, then the cache of the original, which may have them already.
 pub fn folders() -> Vec<PathBuf> {
     let torch = std::env::var_os("TORCH_HOME").map(PathBuf::from).or_else(|| Some(dirs::home_dir()?.join(".cache").join("torch")));
-    std::iter::once(own_folder()).chain(torch.map(|t| t.join("hub").join("checkpoints"))).collect()
+    chosen().into_iter().chain([usual_folder()]).chain(torch.map(|t| t.join("hub").join("checkpoints"))).collect()
 }
 
 /// The folder with the networks, for people, and the bytes they take up there.
@@ -36,8 +52,54 @@ pub fn kept() -> (PathBuf, u64) {
         let files = Model::ALL.into_iter().flat_map(Model::weights).flat_map(|w| [folder.join(w.file), part(folder, w)]);
         files.filter_map(|f| Some(f.metadata().ok()?.len())).sum()
     };
+    if let Some(folder) = chosen() {
+        return (folder.clone(), size(&folder));
+    }
     let all = folders().into_iter().map(|f| (size(&f), f)).find(|(bytes, _)| *bytes > 0);
     all.map_or_else(|| (own_folder(), 0), |(bytes, folder)| (folder, bytes))
+}
+
+/// Moves our networks into another folder. Nothing leaves the old one before all of them have
+/// arrived. Those of the original's cache stay there.
+pub fn take_to(folder: &Path) -> Result<(), String> {
+    let names = Model::ALL.into_iter().flat_map(Model::weights).flat_map(|w| [PathBuf::from(w.file), part(Path::new(""), w)]);
+    let from: Vec<PathBuf> = chosen().into_iter().chain([usual_folder()]).collect();
+    relocate(&from, folder, &names.collect::<Vec<_>>()).map_err(|e| e.to_string())
+}
+
+fn relocate(from: &[PathBuf], to: &Path, names: &[PathBuf]) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    // Also shows that something can be written there.
+    let trial = to.join(".spillover");
+    File::create(&trial)?;
+    std::fs::remove_file(&trial)?;
+    let to = to.canonicalize()?;
+    let mut arrived = Vec::new();
+    for old in from.iter().filter(|f| f.canonicalize().is_ok_and(|f| f != to)).flat_map(|f| names.iter().map(|n| f.join(n))) {
+        let Some(new) = old.file_name().map(|n| to.join(n)) else { continue };
+        if !old.is_file() || new.exists() {
+            continue;
+        }
+        // On the same disk, a second name for the file will do.
+        let copied = std::fs::hard_link(&old, &new).or_else(|_| {
+            let half = new.with_extension("moving");
+            std::fs::copy(&old, &half).and_then(|_| std::fs::rename(&half, &new)).inspect_err(|_| {
+                let _ = std::fs::remove_file(&half);
+            })
+        });
+        if let Err(e) = copied {
+            arrived.iter().for_each(|(_, new): &(PathBuf, PathBuf)| {
+                let _ = std::fs::remove_file(new);
+            });
+            return Err(e);
+        }
+        arrived.push((old, new));
+    }
+    for (old, _) in arrived {
+        // One that cannot be removed only takes up room.
+        let _ = std::fs::remove_file(old);
+    }
+    Ok(())
 }
 
 pub fn missing(model: Model) -> Vec<Weights> {
@@ -362,6 +424,31 @@ mod tests {
 
     fn folder(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!("spillover-{name}-{}", std::process::id()))
+    }
+
+    #[test]
+    fn networks_move_as_a_whole_or_not_at_all() {
+        let (all, names) = (folder("move"), ["a.pt", "b.pt.part", "c.pt"].map(PathBuf::from));
+        let [one, two, new] = ["one", "two", "new/deep"].map(|n| all.join(n));
+        for f in [&one, &two] {
+            std::fs::create_dir_all(f).unwrap();
+        }
+        std::fs::write(one.join("a.pt"), "a").unwrap();
+        std::fs::write(one.join("other.txt"), "not ours").unwrap();
+        std::fs::write(two.join("a.pt"), "an older one").unwrap();
+        std::fs::write(two.join("b.pt.part"), "b").unwrap();
+        let from = [one.clone(), two.clone()];
+        relocate(&from, &new, &names).unwrap();
+        assert_eq!(std::fs::read(new.join("a.pt")).unwrap(), b"a");
+        assert_eq!(std::fs::read(new.join("b.pt.part")).unwrap(), b"b");
+        // What was not moved is not deleted either.
+        assert!(!one.join("a.pt").exists() && one.join("other.txt").exists() && two.join("a.pt").exists() && !two.join("b.pt.part").exists());
+        // Moving to where they are already changes nothing.
+        relocate(std::slice::from_ref(&new), &new, &names).unwrap();
+        assert!(new.join("a.pt").exists());
+        // A file is no folder.
+        assert!(relocate(std::slice::from_ref(&new), &one.join("other.txt"), &names).is_err() && new.join("a.pt").exists());
+        std::fs::remove_dir_all(all).unwrap();
     }
 
     #[test]

@@ -31,6 +31,15 @@ impl Lamp {
     fn winner(&self) -> usize {
         (0..4).max_by(|a, b| self.shares[*a].total_cmp(&self.shares[*b])).unwrap_or(3)
     }
+
+    /// What a lamp shows when `part` of what lies under it is `next`. The brighter one
+    /// has more say in the colour.
+    fn towards(&self, next: &Self, part: f32) -> Self {
+        let (a, b) = (self.glow * (1.0 - part), next.glow * part);
+        let glow = a + b;
+        let share = b / glow.max(1e-6);
+        Self { glow, shares: std::array::from_fn(|s| self.shares[s] + (next.shares[s] - self.shares[s]) * share) }
+    }
 }
 
 /// Something bright that left the matrix for the lane of its stem.
@@ -84,8 +93,9 @@ pub struct Lens {
     scroll: f32,
     /// How sure the network is, 0..=1.
     pub sure: f32,
-    /// A finished song passing by.
+    /// A finished song passing by, from this part of a column on, 0..1.
     again: Vec<Lamp>,
+    past: f32,
     /// For the metal look and the flat one, which can both be on show.
     texture: [TextureHandle; 2],
     mask: [Option<([usize; 2], TextureHandle)>; 2],
@@ -101,7 +111,8 @@ impl Lens {
             claims: Default::default(),
             scroll: 0.0,
             sure: 0.0,
-            again: vec![Lamp::default(); TIMES * PITCHES],
+            again: vec![Lamp::default(); (TIMES + 1) * PITCHES],
+            past: 0.0,
             texture: std::array::from_fn(|_| ctx.load_texture("lens", ColorImage::filled([TIMES, PITCHES], WELL), nearest)),
             mask: [None, None],
         }
@@ -210,8 +221,10 @@ impl Lens {
 
     /// Shows `film` from its column `left` on. While it plays, what sounds at column `at`
     /// lights up. Stems nobody hears are dim.
-    pub fn replay(&mut self, film: &Film, left: i64, at: f32, playing: f32, audible: [bool; 4]) {
+    pub fn replay(&mut self, film: &Film, left: f32, at: f32, playing: f32, audible: [bool; 4]) {
         self.again.fill(Lamp::default());
+        self.past = left - left.floor();
+        let left = left.floor() as i64;
         for (i, lamps) in self.again.chunks_mut(PITCHES).enumerate() {
             let column = left + i as i64;
             let behind = at - column as f32;
@@ -225,6 +238,11 @@ impl Lens {
                 *to = lamp;
             }
         }
+    }
+
+    /// Columns the picture still has to glide. A fast GPU is done with it before it arrives.
+    pub fn away(&self) -> f32 {
+        self.scroll
     }
 
     /// Empties the lamps in `columns`. They go to `film`, from its column `to` on, and as
@@ -270,7 +288,8 @@ impl Lens {
             }
         }
         self.scroll *= if still { 0.0 } else { (-dt * 9.0).exp() };
-        if self.scroll < 0.5 {
+        // Too little to see.
+        if self.scroll < 0.01 {
             self.scroll = 0.0;
         }
         moving > 0.004 || self.scroll > 0.0
@@ -289,13 +308,15 @@ impl Lens {
 
     /// `again` shows what [`Self::replay`] put up.
     pub fn draw(&mut self, p: &Painter, rect: Rect, strength: f32, again: bool) {
-        let scroll = self.scroll.round() as usize;
+        // The picture glides behind the lamps, which show what lies under them.
+        let (picture, start) = if again { (&self.again, self.past) } else { (&self.shown, TIMES as f32 - self.scroll.min(TIMES as f32)) };
+        let (first, part) = (start as usize, start.fract());
         let look = flat() as usize;
         let mut pixels = Vec::with_capacity(TIMES * PITCHES);
         for row in (0..PITCHES).rev() {
             for column in 0..TIMES {
-                let lamp = if again { &self.again[column * PITCHES + row] } else { &self.shown[(TIMES + column - scroll.min(TIMES)) * PITCHES + row] };
-                pixels.push(color(lamp, strength));
+                let i = (first + column) * PITCHES + row;
+                pixels.push(if part > 0.0 { color(&picture[i].towards(&picture[i + PITCHES], part), strength) } else { color(&picture[i], strength) });
             }
         }
         self.texture[look].set(ColorImage::new([TIMES, PITCHES], pixels), TextureOptions::NEAREST);
@@ -405,10 +426,10 @@ mod tests {
         let glow = |c: i64| film.column(c).map(|l| l.glow).sum::<f32>();
         assert!(glow(29) == 0.0 && glow(130) == 0.0 && glow(-1) == 0.0 && film.columns() == 130);
         assert!(glow(30) > 0.0 && film.column(129).all(|l| l.winner() == 2));
-        lens.replay(&film, 20, 40.5, 1.0, [true; 4]);
+        lens.replay(&film, 20.0, 40.5, 1.0, [true; 4]);
         let seen = |lens: &Lens, c: usize| lens.again[(c - 20) * PITCHES].glow;
         assert!(seen(&lens, 40) > seen(&lens, 35) && seen(&lens, 35) > seen(&lens, 60) && seen(&lens, 60) > 0.2 && seen(&lens, 29) == 0.0);
-        lens.replay(&film, 20, 40.5, 1.0, [true, true, false, true]);
+        lens.replay(&film, 20.0, 40.5, 1.0, [true, true, false, true]);
         assert!(seen(&lens, 60) < 0.1);
         assert!(lens.spill(0..100, 500, &mut Film::default(), 0).is_empty());
 
@@ -445,7 +466,14 @@ mod tests {
         let mut lens = Lens::new(&egui::Context::default());
         lens.write("DROP A SONG", |i| i % 4);
         lens.advance(100);
-        let frames = (0..600).find(|_| !lens.step(0.016, false));
+        // It slows down without a last jump.
+        let mut last = lens.scroll;
+        let frames = (0..600).find(|_| {
+            let moves = lens.step(0.016, false);
+            let step = std::mem::replace(&mut last, lens.scroll) - lens.scroll;
+            assert!(step >= 0.0 && (lens.scroll > 1.0 || step < 0.2));
+            !moves
+        });
         assert!(frames.is_some_and(|f| f > 5));
         assert!(!lens.step(0.016, true));
     }

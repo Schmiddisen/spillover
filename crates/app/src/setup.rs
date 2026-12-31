@@ -33,15 +33,16 @@ pub fn duration(seconds: f32) -> String {
 impl App {
     /// Finds out how fast this computer is, beside the window.
     pub fn measure(&mut self, ctx: &egui::Context) {
-        let device = self.settings.device();
-        if self.measuring.is_some() || self.machine.as_ref().is_some_and(|(d, _)| *d == device) || self.run.is_some() {
+        let place = self.settings.place();
+        if self.measuring.is_some() || self.machine.as_ref().is_some_and(|(p, _)| *p == place) || self.run.is_some() {
             return;
         }
         let (tell, hear) = channel();
         self.measuring = Some(hear);
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let _ = tell.send((device, Machine::measure(device)));
+            let machine = Machine::measure(place.0, place.1.as_deref());
+            let _ = tell.send((place, machine));
             ctx.request_repaint();
         });
     }
@@ -51,7 +52,7 @@ impl App {
     fn expected(&self, model: Model, quality: Quality) -> Option<f32> {
         const SONG: f32 = 180.0;
         let known = self.settings.speeds.get(&self.settings.kind(model, quality)).map(|s| s * SONG);
-        known.or_else(|| self.machine.as_ref().filter(|(d, _)| *d == self.settings.device()).map(|(_, m)| m.seconds(model, quality, SONG)))
+        known.or_else(|| self.machine.as_ref().filter(|(p, _)| *p == self.settings.place()).map(|(_, m)| m.seconds(model, quality, SONG)))
     }
 
     /// The two networks side by side, and the qualities of the chosen one.

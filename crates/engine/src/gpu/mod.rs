@@ -81,28 +81,60 @@ unsafe impl Send for Gpu {}
 // SAFETY: as above.
 unsafe impl Send for Tensor {}
 
+/// Every way to reach a GPU that will do, the best first, and what people know it by. One GPU
+/// may have several drivers.
+fn adapters() -> Vec<(wgpu::Adapter, String)> {
+    let mut all = pollster::block_on(wgpu::Instance::default().enumerate_adapters(wgpu::Backends::PRIMARY));
+    // Part of the name of the one to use, for trying things.
+    let wish = std::env::var("SPILLOVER_GPU").ok().map(|w| w.to_lowercase());
+    all.retain(|a| {
+        let info = a.get_info();
+        let wanted = wish.as_ref().map_or(info.device_type != wgpu::DeviceType::Cpu, |w| info.name.to_lowercase().contains(w));
+        wanted && a.features().contains(wgpu::Features::IMMEDIATES)
+    });
+    all.sort_by_key(|a| {
+        let info = a.get_info();
+        let kind = match info.device_type {
+            wgpu::DeviceType::DiscreteGpu => 2,
+            wgpu::DeviceType::IntegratedGpu => 1,
+            _ => 0,
+        };
+        // Those of the same kind go by their slots, which stay the same.
+        (std::cmp::Reverse((kind, a.features().contains(wgpu::Features::SHADER_F16), info.backend == wgpu::Backend::Vulkan)), info.device_pci_bus_id)
+    });
+    // Vulkan lists a GPU twice if its driver is installed twice.
+    all.dedup_by(|a, b| {
+        let (a, b) = (a.get_info(), b.get_info());
+        a.backend == wgpu::Backend::Vulkan && !a.device_pci_bus_id.is_empty() && (a.backend, a.name, a.device_pci_bus_id) == (b.backend, b.name, b.device_pci_bus_id)
+    });
+    let kinds: Vec<_> = all.iter().map(|a| (a.get_info().name, a.get_info().backend)).collect();
+    all.into_iter().zip(numbered(&kinds)).collect()
+}
+
+/// Names that differ even for two of the same GPU, which every way to reach them lists apart.
+fn numbered(kinds: &[(String, wgpu::Backend)]) -> Vec<String> {
+    let earlier = |i: usize| kinds[..i].iter().filter(|k| **k == kinds[i]).count();
+    (0..kinds.len()).map(|i| if earlier(i) == 0 { kinds[i].0.clone() } else { format!("{} ({})", kinds[i].0, earlier(i) + 1) }).collect()
+}
+
+/// Names of the GPUs here, the best first.
+pub fn gpus() -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for (_, name) in adapters() {
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    names
+}
+
 impl Gpu {
-    /// The best GPU here, and its name.
-    pub fn open() -> Result<(Self, String), Error> {
-        let instance = wgpu::Instance::default();
-        let adapters = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::PRIMARY));
-        // Part of the name of the one to use, if the choice below is wrong.
-        let wish = std::env::var("SPILLOVER_GPU").ok().map(|w| w.to_lowercase());
-        let adapter = adapters
-            .into_iter()
-            .filter(|a| a.features().contains(wgpu::Features::IMMEDIATES))
-            .filter(|a| match &wish {
-                Some(w) => a.get_info().name.to_lowercase().contains(w),
-                None => a.get_info().device_type != wgpu::DeviceType::Cpu,
-            })
-            .max_by_key(|a| {
-                let kind = match a.get_info().device_type {
-                    wgpu::DeviceType::DiscreteGpu => 2,
-                    wgpu::DeviceType::IntegratedGpu => 1,
-                    _ => 0,
-                };
-                (kind, a.features().contains(wgpu::Features::SHADER_F16), a.get_info().backend == wgpu::Backend::Vulkan)
-            })
+    /// The GPU of this name, or else the best one, and its name.
+    pub fn open(name: Option<&str>) -> Result<(Self, String), Error> {
+        let mut adapters = adapters();
+        let place = adapters.iter().position(|(_, n)| Some(n.as_str()) == name).unwrap_or(0);
+        let (adapter, name) = (place < adapters.len())
+            .then(|| adapters.swap_remove(place))
             .ok_or_else(|| Error::Gpu(if cfg!(target_os = "linux") { "no Vulkan driver for one was found" } else { "none was found" }.into()))?;
         let info = adapter.get_info();
         let able = Abilities::of(&adapter);
@@ -152,12 +184,12 @@ impl Gpu {
             profile: std::env::var_os("SPILLOVER_PROFILE").map(|_| Default::default()),
         };
         gpu.prove()?;
-        gpu.tune();
+        gpu.tune(&name);
         // Few enough multiplications for the slowest.
         let speed = gpu.speed(0.004);
         gpu.turn.set(speed * TURN);
         gpu.cool.set(speed * TURN);
-        Ok((gpu, info.name))
+        Ok((gpu, name))
     }
 
     /// Tries the shaders on a few numbers. Matrix units that fail or give wrong answers are
@@ -192,15 +224,16 @@ impl Gpu {
 
     /// Finds the fastest of the lean shaders that give the right answers here. Which one that
     /// is depends on caches and registers, of which GPUs do not tell.
-    fn tune(&mut self) {
-        /// What was found, for the next time a model is loaded.
-        static FOUND: std::sync::Mutex<Option<(Option<Product>, Option<Look>)>> = std::sync::Mutex::new(None);
+    fn tune(&mut self, name: &str) {
+        type Best = (Option<Product>, Option<Look>);
+        /// What was found on which GPU, for the next time a model is loaded.
+        static FOUND: std::sync::Mutex<Option<(String, Best)>> = std::sync::Mutex::new(None);
         if !self.able.teams {
             return;
         }
         let mut known = FOUND.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(best) = *known {
-            (self.able.product, self.able.look) = best;
+        if let Some((_, best)) = known.as_ref().filter(|k| k.0 == name) {
+            (self.able.product, self.able.look) = *best;
             return;
         }
         /// Rounds, of which the fastest counts. GPUs that rest take a while to wake up.
@@ -269,7 +302,7 @@ impl Gpu {
             Some(w) => (w.first().and_then(|i| Product::ALL.get(*i)).copied(), w.get(1).and_then(|i| Look::ALL.get(*i)).copied()),
             None => (trials[best(0)].0, trials[best(1)].1),
         };
-        *known = Some((self.able.product, self.able.look));
+        *known = Some((name.to_string(), (self.able.product, self.able.look)));
         self.profile = speak;
     }
 
@@ -933,3 +966,15 @@ impl Backend for Gpu {
 }
 
 const _: () = assert!(BINS < 1040);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn twins_get_numbers() {
+        use wgpu::Backend::{Dx12, Vulkan};
+        let kinds = [("A", Vulkan), ("A", Vulkan), ("B", Vulkan), ("A", Dx12), ("A", Dx12)].map(|(n, b)| (n.to_string(), b));
+        assert_eq!(numbered(&kinds), ["A", "A (2)", "B", "A", "A (2)"]);
+    }
+}
