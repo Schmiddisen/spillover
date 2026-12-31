@@ -100,8 +100,8 @@ impl Abilities {
             Some(_) => info.subgroup_max_size.clamp(16, 128),
             None => 64,
         };
-        // Tried on an RX 5600 XT only, so other vendors keep what they had. SPILLOVER_WIDE is for
-        // trying it elsewhere (1), or without (0).
+        // Only a wish: they are used if they turn out right and faster. Other vendors keep what they
+        // had, as nobody tried. SPILLOVER_WIDE is for trying it elsewhere (1), or without (0).
         let wide = match std::env::var("SPILLOVER_WIDE").ok().as_deref() {
             Some("0") => false,
             Some(_) => true,
@@ -113,9 +113,9 @@ impl Abilities {
         Self { half, tile, single, together, block: 64, teams, product: None, look: None, wide }.sized()
     }
 
-    /// Without matrix units.
+    /// Without matrix units or wide kernels.
     pub fn plain(self) -> Self {
-        Self { tile: None, together: 64, teams: false, product: None, look: None, ..self }.sized()
+        Self { tile: None, together: 64, teams: false, product: None, look: None, wide: false, ..self }.sized()
     }
 
     /// Metal gets small blocks, as all sums of a block have to fit into registers.

@@ -20,7 +20,7 @@ use wgpu::util::DeviceExt;
 use crate::Error;
 use crate::checkpoint::Floats;
 use crate::model::{BINS, FEATURES, PATCHES};
-use crate::net::{Activation, Adapter, Axis, Backend, Block, Conv, Downsample, Grid, Linear, Norm, Rotary, Spectral, TILE, pad};
+use crate::net::{Activation, Adapter, Axis, Backend, Block, Conv, Downsample, GatedConv, Grid, Linear, Norm, Rotary, Spectral, TILE, pad};
 
 pub use shader::Abilities;
 use shader::{Look, Product};
@@ -55,6 +55,11 @@ impl Into {
     /// Rows `step` channels apart.
     fn rows(at: usize, step: usize) -> Self {
         Self { at, stride: 1, step: 0, leap: step }
+    }
+
+    /// Where row `row` goes.
+    fn place(self, row: usize) -> usize {
+        self.at + row % self.stride * self.step + row / self.stride * self.leap
     }
 }
 
@@ -206,7 +211,7 @@ impl Gpu {
             memory: memory(&adapter),
             profile: std::env::var_os("SPILLOVER_PROFILE").map(|_| Default::default()),
         };
-        gpu.prove()?;
+        gpu.prove(&name)?;
         gpu.tune(&name);
         // Few enough multiplications for the slowest.
         let speed = gpu.speed(0.004);
@@ -217,7 +222,7 @@ impl Gpu {
 
     /// Tries the shaders on a few numbers. Matrix units that fail or give wrong answers are
     /// not used, and a GPU whose plain shaders do is not used at all.
-    fn prove(&mut self) -> Result<(), Error> {
+    fn prove(&mut self, name: &str) -> Result<(), Error> {
         let best = self.able;
         self.able = best.plain();
         let right = self.sample();
@@ -226,6 +231,9 @@ impl Gpu {
             return Err(Error::Gpu(e));
         }
         if best.tile.is_none() {
+            if best.wide {
+                self.widen(name);
+            }
             return Ok(());
         }
         self.able = best;
@@ -243,6 +251,150 @@ impl Gpu {
             self.pipelines.borrow_mut().clear();
         }
         Ok(())
+    }
+
+    /// Goes over to the wide kernels if they give the right answers here and are faster.
+    fn widen(&mut self, name: &str) {
+        /// What came of it on which GPU, for the next time a model is loaded.
+        static FOUND: std::sync::Mutex<Option<(String, bool)>> = std::sync::Mutex::new(None);
+        let mut known = FOUND.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, good)) = known.as_ref().filter(|k| k.0 == name) {
+            self.able.wide = *good;
+            return;
+        }
+        let speak = self.profile.take();
+        let right = self.rehearse();
+        self.able.wide = true;
+        let found = self.rehearse();
+        let near = right.iter().zip(&found).all(|(r, f)| (r - f).abs() <= 0.02 * r.abs().max(1.0));
+        let trouble = self.trouble().or((!near).then(|| "wrong answers".into()));
+        *self.lost.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let mut times = [f64::MAX; 2];
+        if trouble.is_none() {
+            // GPUs that rest take a while to wake up, so the fastest of some rounds counts.
+            for _ in 0..4 {
+                for (wide, time) in [false, true].into_iter().zip(&mut times) {
+                    self.able.wide = wide;
+                    *time = time.min(self.stopwatch());
+                }
+            }
+        }
+        // A wish is a wish, but never for wrong answers.
+        self.able.wide = trouble.is_none() && (times[1] < times[0] || std::env::var_os("SPILLOVER_WIDE").is_some());
+        if speak.is_some() {
+            match trouble {
+                Some(e) => eprintln!("Wide kernels do not work: {e}"),
+                None => eprintln!("Wide kernels take {:.1} ms instead of {:.1}", times[1] * 1e3, times[0] * 1e3),
+            }
+        }
+        *known = Some((name.to_string(), self.able.wide));
+        self.profile = speak;
+    }
+
+    /// Seconds for a product and an attention as large as those in the networks.
+    fn stopwatch(&self) -> f64 {
+        const REPEATS: usize = 3;
+        let (rows, n_in, n_out) = (256, 1024, 4096);
+        let l = Linear { w: self.matrix(vec![0.0; n_in * n_out].into(), n_in), b: None, n_in, n_out };
+        let (near, far) = (self.pitch(n_in), self.pitch(n_out));
+        let (x, y) = (self.tensor(rows * near), self.tensor(rows * far));
+        let (heads, head, keys) = (8, 64, 512);
+        let width = 3 * heads * head + if self.able.wide { SEQUENCE_ROOM } else { 0 };
+        let kv = self.tensor(keys * width);
+        let part = |i: usize| [i * heads * head, 0, head, width];
+        let a = Attention { queries: keys, keys, heads, batches: 1, head, true_head: head, q: part(0), k: part(1), v: part(2), o: [0, 0, head, self.pitch(heads * head)], g: [0; 4], bias: (0, 0) };
+        let mut took = f64::MAX;
+        // The first one has to be translated.
+        for _ in 0..2 {
+            self.finish();
+            let one = Instant::now();
+            for _ in 0..REPEATS {
+                self.linear(&l, &x, 0, &y, Into::rows(0, far), rows, near, false, false);
+                self.attention(a, &kv.buffer, &kv, &y, None, None, None);
+            }
+            self.finish();
+            took = took.min(one.elapsed().as_secs_f64());
+        }
+        took
+    }
+
+    /// Answers of small layers built like those of the networks, with work cut into pieces. All
+    /// that wide kernels do differently has a part in them.
+    fn rehearse(&self) -> Vec<f32> {
+        let turn = self.turn.replace(4e6);
+        let grid = Grid { frames: 70, bands: 20 };
+        let numbers = |count: usize, step: usize| -> Vec<f32> { (0..count).map(|i| ((i * step + i / 251) % 251) as f32 / 125.0 - 1.0).collect() };
+        let some = |count: usize, step: usize| self.weights(numbers(count, step).into());
+        let linear = |n_in: usize, n_out: usize, bias: bool| {
+            // Sums stay as small as they are in the networks.
+            let small = 1.5 / (n_in as f32).sqrt();
+            let w: Vec<f32> = numbers(n_in * n_out, 37).iter().map(|v| v * small).collect();
+            Linear { w: self.matrix(w.into(), n_in), b: bias.then(|| some(n_out, 11)), n_in, n_out }
+        };
+        let norm = |dim: usize, shift: bool| Norm { scale: self.weights(numbers(dim, 29).iter().map(|v| 1.0 + 0.3 * v).collect::<Vec<_>>().into()), shift: shift.then(|| some(dim, 17)), dim, eps: 1e-5 };
+        // Rows of what is real.
+        let real = |x: &Tensor, dim: usize, grid: Grid| -> Vec<f32> {
+            let all = self.read(x, grid.rows() * dim);
+            all.chunks(grid.stride() * dim).take(grid.frames).flat_map(|f| &f[..grid.bands * dim]).copied().collect()
+        };
+        let mut out = Vec::new();
+        // The first kind is that of the separators, the second and third are those of the encoders.
+        for (separator, head) in [(true, 64), (false, 64), (false, 80)] {
+            let (heads, dim) = (2, 2 * head);
+            let block = Block {
+                dim,
+                heads,
+                head,
+                norm_attention: norm(dim, !separator),
+                qkv: linear(dim, 3 * dim, !separator),
+                gate: separator.then(|| linear(dim, TILE, true)),
+                value_gain: separator.then(|| some(TILE, 7)),
+                out: linear(dim, dim, !separator),
+                conv: separator.then(|| GatedConv {
+                    norm_in: norm(dim, false),
+                    proj_in: linear(dim, 2 * dim, true),
+                    conv: Conv { w: some(3 * dim, 13), b: some(dim, 19), dim, kernel: 3 },
+                    norm_out: norm(dim, false),
+                    proj_out: linear(dim, dim, true),
+                }),
+                norm_feed: norm(dim, !separator),
+                feed_in: linear(dim, 4 * dim, true),
+                feed_out: linear(if separator { 4 * dim } else { 2 * dim }, dim, true),
+                activation: if separator { Activation::Gelu } else { Activation::GateValue },
+                norm: separator.then(|| norm(dim, false)),
+            };
+            let turns: Vec<f32> = (0..grid.frames * head / 2).flat_map(|i| [(i as f32 * 0.1).cos(), (i as f32 * 0.1).sin()]).collect();
+            let rotary = Rotary { table: self.weights(turns.into()), positions: grid.frames };
+            let mut x = self.upload(&numbers(grid.rows() * dim, 71));
+            for axis in [Axis::Time, Axis::Band] {
+                self.block(&mut x, grid, axis, &block, &rotary);
+                out.extend(real(&x, dim, grid));
+            }
+        }
+        let (dim, heads, wide, queries) = (64, 2, 32, 24);
+        let x = self.upload(&numbers(grid.rows() * dim, 71));
+        let y = self.conv(&x, grid, &linear(9 * dim, dim, true));
+        out.extend(real(&y, dim, grid));
+        let spectral = Spectral {
+            dim,
+            heads,
+            head: wide,
+            wide,
+            queries,
+            keys: grid.bands,
+            query: some(heads * pad(queries) * wide, 23),
+            bias: some(heads * pad(queries) * pad(grid.bands), 31),
+            norm: norm(dim, false),
+            key_value: linear(dim, 2 * heads * wide, false),
+            out: linear(heads * wide, dim, false),
+            norm_feed: norm(dim, false),
+            feed_in: linear(dim, 4 * dim, true),
+            feed_out: linear(2 * dim, dim, true),
+        };
+        let y = self.spectral(y, grid, &spectral);
+        out.extend(real(&y, dim, Grid { frames: grid.frames, bands: queries }));
+        self.turn.set(turn);
+        out
     }
 
     /// Finds the fastest of the lean shaders that give the right answers here. Which one that
@@ -527,7 +679,7 @@ impl Gpu {
     #[allow(clippy::too_many_arguments)]
     fn multiply(&self, l: &Linear<wgpu::Buffer>, x: &Tensor, y: &Tensor, [count, x_at, stride, x_stride, x_step, first]: [usize; 6], to: Into, add: bool, gelu: bool, extra: &[&str]) {
         // Only the wide kernel knows rows with room in between.
-        let packed = [count, x_at, to.at + first * to.leap, l.n_in, l.n_out, stride, x_stride].map(|v| v as u32);
+        let packed = [count, x_at, to.place(first), l.n_in, l.n_out, stride, x_stride].map(|v| v as u32);
         let mut flags = extra.to_vec();
         let mut buffers = vec![(0, &x.buffer), (1, &l.w), (2, &y.buffer)];
         if let Some(b) = &l.b {
