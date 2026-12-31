@@ -166,6 +166,10 @@ impl Gpu {
             .ok_or_else(|| Error::Gpu(if cfg!(target_os = "linux") { "no Vulkan driver for one was found" } else { "none was found" }.into()))?;
         let info = adapter.get_info();
         let able = Abilities::of(&adapter);
+        if talks() {
+            eprintln!("{name}, {:?}, {} {}", info.backend, info.driver, info.driver_info);
+            eprintln!("16-bit floats: {}, matrix units: {}, wide kernels: {}", able.half, able.tile.is_some(), if able.wide { "to be tried" } else { "not for this one" });
+        }
         let mut features = wgpu::Features::IMMEDIATES;
         if able.half {
             features |= wgpu::Features::SHADER_F16;
@@ -281,7 +285,7 @@ impl Gpu {
         }
         // A wish is a wish, but never for wrong answers.
         self.able.wide = trouble.is_none() && (times[1] < times[0] || std::env::var_os("SPILLOVER_WIDE").is_some());
-        if speak.is_some() {
+        if speak.is_some() || talks() {
             match trouble {
                 Some(e) => eprintln!("Wide kernels do not work: {e}"),
                 None => eprintln!("Wide kernels take {:.1} ms instead of {:.1}", times[1] * 1e3, times[0] * 1e3),
@@ -838,6 +842,11 @@ impl Gpu {
             self.run("attention", &flags, &[("HEAD", a.head as u32), ("SPAN", span)], &buffers, &params, groups);
         }
     }
+}
+
+/// Whether to say what is found out about the GPU, for reports.
+fn talks() -> bool {
+    std::env::var_os("SPILLOVER_SAY").is_some()
 }
 
 /// Bytes of memory on a graphics card. SPILLOVER_MEMORY, in GB, pretends that it has less.
